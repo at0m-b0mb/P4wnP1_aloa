@@ -589,10 +589,14 @@ chmod 0600 "${CREDS_FILE}"
 # wear levelling can leave the old contents in blocks the filesystem can no
 # longer reach. The panel says so rather than claiming the data is gone.
 #
-# Written only when the panel binary is actually installed. On a plain image
+# Written only when a panel binary is actually installed. On a plain image
 # there is no screen to read it from, so an extra copy of the credentials
 # would be pure exposure for no benefit.
-if [ -x /usr/local/bin/p4wnp1-oled ]; then
+#
+# Two panels can be the screen: the OLED HAT client (p4wnp1-oled) and the
+# CardputerZero front-end (p4wnp1-panel). Either one consumes this file and
+# shreds it on acknowledgement, so the handoff is written when either is present.
+if [ -x /usr/local/bin/p4wnp1-oled ] || [ -x /usr/bin/p4wnp1_panel ]; then
     PANEL_HANDOFF="${FLAG_DIR}/firstboot-creds"
     umask 077
     {
