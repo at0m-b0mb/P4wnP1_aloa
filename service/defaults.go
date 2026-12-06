@@ -1,6 +1,7 @@
 package service
 
 import (
+	"github.com/mame82/P4wnP1_aloa/common_web"
 	pb "github.com/mame82/P4wnP1_aloa/proto"
 )
 
@@ -162,8 +163,8 @@ func GetDefaultGadgetSettings() (res pb.GadgetSettings) {
 		Enabled:          false,
 		Vid:              "0x1d6b",
 		Pid:              "0x1347",
-		Manufacturer:     "MaMe82",
-		Product:          "P4wnP1 by MaMe82",
+		Manufacturer:     common_web.DEFAULT_USB_MANUFACTURER, // see common_web/usb_identity.go
+		Product:          common_web.DEFAULT_USB_PRODUCT,
 		Serial:           "deadbeef1337",
 		Use_CDC_ECM:      false,
 		Use_RNDIS:        false,

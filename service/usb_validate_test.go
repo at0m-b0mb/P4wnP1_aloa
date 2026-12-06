@@ -31,7 +31,7 @@ import (
 func validSettings() *pb.GadgetSettings {
 	return &pb.GadgetSettings{
 		Enabled: true, Vid: "0x1d6b", Pid: "0x0104",
-		Manufacturer: "MaMe82", Product: "P4wnP1", Serial: "deadbeef1337",
+		Manufacturer: "at0m-b0mb", Product: "P4wnP1", Serial: "deadbeef1337",
 		Use_RNDIS:      true,
 		RndisSettings:  &pb.GadgetSettingsEthernet{DevAddr: "42:63:65:12:34:56", HostAddr: "42:63:65:56:34:12"},
 		Use_CDC_ECM:    true,

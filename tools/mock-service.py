@@ -39,7 +39,7 @@ def err(msg):
 
 USB = {
     "enabled": True, "vid": "0x1d6b", "pid": "0x0137",
-    "manufacturer": "MaMe82", "product": "P4wnP1 by MaMe82", "serial": "deadbeef1337",
+    "manufacturer": "at0m-b0mb", "product": "P4wnP1 A.L.O.A.", "serial": "deadbeef1337",
     "use_CDC_ECM": False, "use_RNDIS": True, "use_HID_KEYBOARD": True,
     "use_HID_MOUSE": True, "use_HID_RAW": True, "use_UMS": False, "use_SERIAL": False,
     "rndis_settings": {"host_addr": "02:1a:11:00:00:01", "dev_addr": "02:1a:11:00:00:02"},

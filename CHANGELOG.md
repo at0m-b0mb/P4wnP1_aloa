@@ -1,5 +1,46 @@
 # changelog
 
+## v0.9.3 -- 2026-12-06 -- the device names its maintainer, and the CardputerZero boots straight into P4wnP1
+
+### The USB identity
+
+- **New default strings.** The default gadget's manufacturer string is now
+  `at0m-b0mb` (was `MaMe82`) and its product `P4wnP1 A.L.O.A.` (was
+  `P4wnP1 by MaMe82`): in the service's default, the shipped database
+  (`dist/db/init.db`), the fallback script `servicestart.sh`, the defaults of
+  `P4wnP1_cli usb set` and the tutorial. A USB descriptor names the maker of
+  the device in the port; MaMe82 stays credited as P4wnP1's author in the
+  README, the source headers and this file. The strings live in one place,
+  `common_web/usb_identity.go`, shared by the service and the CLI.
+- **Unchanged on purpose:** VID:PID `0x1d6b:0x1347`, the serial
+  `deadbeef1337`, the MAC defaults and the word "P4wnP1" in the product name,
+  all of which detection rules match. The configfs gadget is still called
+  `mame82_gadget`; no host sees that name.
+- **Existing devices are migrated when the engine starts.** A stored USB
+  template whose manufacturer AND product both still equal the old defaults,
+  exactly, gets the new ones before the startup template deploys. A template
+  where an operator changed either string is not touched, not even rewritten.
+  Tested against the database v0.9.2 shipped
+  (`service/testdata/init-v0.9.2.db`, hash pinned).
+- **`tools/initdb -usb-identity`** applies that same migration to the shipped
+  database, and the tool now writes live values only. A badger backup keeps
+  every version of every key, so after the SSID rename the file still held the
+  old 32-byte SSID as a superseded version; it now holds one version per key.
+
+### The CardputerZero package (p4wnp1-aloa 0.9.3 .deb, p4wnp1-panel 0.9.3)
+
+- **Auto-start goes from the boot logo straight to P4wnP1.** The gate used to
+  fire from a timer 8 s after login, so the launcher drew first and was closed
+  again. Now the gate starts with the session, ordered before APPLaunch, and
+  decides before the launcher draws: if the engine answers, the launcher's
+  start is cancelled and the panel opens instead; if the engine is stopped or
+  silent, the launcher opens as usual and nothing takes the screen later. If
+  the panel cannot start, the launcher is started again. The panel keeps the
+  boot logo up until its first frame, not a black screen.
+- **The panel's Target row** reads the USB controller's own status register.
+  Unplugging the cable used to leave it on "computer connected": the CM0 has
+  no VBUS sense and the UDC state never leaves `configured`.
+
 ## v0.9.2 -- 2026-12-06 -- the panel's key opens only the panel's doors
 
 A security review of the engine, the CardputerZero panel and the packaging

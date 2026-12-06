@@ -834,6 +834,14 @@ This fork modernises the toolchain, adds authentication, a JSON API, arm64 suppo
 console, DuckyScript conversion and a verified image pipeline — and fixes the reason a flashed
 device never worked.
 
+**What a host sees.** Plugged in, the device reports its manufacturer as `at0m-b0mb`, the
+maintainer of this fork, and its product as `P4wnP1 A.L.O.A.` (up to v0.9.2 it said `MaMe82` /
+`P4wnP1 by MaMe82`). A USB descriptor names who made the device in the port; MaMe82's authorship
+of P4wnP1 is credited here. VID:PID `0x1d6b:0x1347`, the serial `deadbeef1337` and the word
+"P4wnP1" in the product name are unchanged, so detection rules keep matching. When the engine
+starts, a stored USB template that still carries both old strings gets the new ones; a template
+where an operator changed either string is left alone.
+
 <p align="center"><sub>
 Fraunces for identity and figures · Inter for interface text · system monospace for measured values<br>
 Warm paper with two golds; dark mode is true black

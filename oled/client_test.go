@@ -297,8 +297,8 @@ func TestHIDScriptDirMatchesService(t *testing.T) {
 func TestSetUSBFunctionsPreservesTheRestOfTheGadget(t *testing.T) {
 	c, rec := withClient(t)
 	rec.reply["GetDeployedGadgetSetting"] = `{
-		"vid":"0x1d6c","pid":"0x1347","manufacturer":"MaMe82",
-		"product":"P4wnP1 by MaMe82","serial":"deadbeef1337",
+		"vid":"0x1d6c","pid":"0x1347","manufacturer":"at0m-b0mb",
+		"product":"P4wnP1 A.L.O.A.","serial":"deadbeef1337",
 		"use_HID_KEYBOARD":false,"use_RNDIS":true}`
 
 	if err := c.SetUSBFunctions(map[string]bool{"use_HID_KEYBOARD": true}); err != nil {

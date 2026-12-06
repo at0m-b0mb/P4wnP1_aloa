@@ -3,6 +3,7 @@ package cli_client
 import (
 	"encoding/json"
 	"fmt"
+	"github.com/mame82/P4wnP1_aloa/common_web"
 	pb "github.com/mame82/P4wnP1_aloa/proto"
 	"github.com/spf13/cobra"
 	"log"
@@ -33,8 +34,8 @@ var (
 	tmpUsbSerialnumber = "deadbeef1337"
 	tmpUsbVid          = "0x1d6b"
 	tmpUsbPid          = "0x1347"
-	tmpUsbManufacturer = "MaMe82"
-	tmpUsbProduct      = "P4wnP1 by MaMe82"
+	tmpUsbManufacturer = common_web.DEFAULT_USB_MANUFACTURER
+	tmpUsbProduct      = common_web.DEFAULT_USB_PRODUCT
 )
 
 func PrintGadgetSettings(gs *pb.GadgetSettings, useJson bool) {
@@ -322,8 +323,8 @@ func init() {
 	cmdUsbSet.Flags().StringVarP(&tmpUsbSerialnumber, "sn", "x", "deadbeef1337", "Serial number (alpha numeric)")
 	cmdUsbSet.Flags().StringVarP(&tmpUsbVid, "vid", "v", "0x1d6b", "Vendor ID (format '0x1d6b')")
 	cmdUsbSet.Flags().StringVarP(&tmpUsbPid, "pid", "p", "0x1347", "Product ID (format '0x1347')")
-	cmdUsbSet.Flags().StringVarP(&tmpUsbManufacturer, "manufacturer", "f", "MaMe82", "Manufacturer string")
-	cmdUsbSet.Flags().StringVarP(&tmpUsbProduct, "product", "o", "P4wnP1 by MaMe82", "Product name string")
+	cmdUsbSet.Flags().StringVarP(&tmpUsbManufacturer, "manufacturer", "f", common_web.DEFAULT_USB_MANUFACTURER, "Manufacturer string")
+	cmdUsbSet.Flags().StringVarP(&tmpUsbProduct, "product", "o", common_web.DEFAULT_USB_PRODUCT, "Product name string")
 
 	cmdUsbMount.Flags().BoolVar(&tmpUsbUMSCdromMode, "ums-cdrom", false, "If this flag is set, UMS emulates a CD-Rom instead of a flashdrive (ignored, if UMS disabled)")
 	cmdUsbMount.Flags().StringVar(&tmpUsbUMSFile, "ums-file", "", "Path to the image or block device backing UMS (ignored, if UMS disabled)")

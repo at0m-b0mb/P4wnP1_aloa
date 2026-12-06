@@ -23,7 +23,7 @@ os_holds_wifi() {
 }
 
 # Enable USB functions RNDIS, CDC ECM
-P4wnP1_cli usb set --vid 0x1d6c --pid 0x1347 --manufacturer "MaMe82" --sn "deadbeef1337" --product "P4wnP1 by MaMe82" --rndis --cdc-ecm
+P4wnP1_cli usb set --vid 0x1d6c --pid 0x1347 --manufacturer "at0m-b0mb" --sn "deadbeef1337" --product "P4wnP1 A.L.O.A." --rndis --cdc-ecm
 
 # Configure USB ethernet interface "usbeth" to run a DHCP server
 #   - use IPv4 172.16.0.1 for interface with netmask 255.255.255.252

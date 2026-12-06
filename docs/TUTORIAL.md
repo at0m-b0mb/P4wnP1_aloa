@@ -1027,9 +1027,9 @@ Flags:
   -k, --hid-keyboard          Use the HID KEYBOARD gadget function
   -m, --hid-mouse             Use the HID MOUSE gadget function
   -g, --hid-raw               Use the HID RAW gadget function
-  -f, --manufacturer string   Manufacturer string (default "MaMe82")
+  -f, --manufacturer string   Manufacturer string (default "at0m-b0mb")
   -p, --pid string            Product ID (format '0x1347') (default "0x1347")
-  -o, --product string        Product name string (default "P4wnP1 by MaMe82")
+  -o, --product string        Product name string (default "P4wnP1 A.L.O.A.")
   -r, --rndis                 Use the RNDIS gadget function
   -s, --serial                Use the SERIAL gadget function
   -x, --sn string             Serial number (alpha numeric) (default "deadbeef1337")

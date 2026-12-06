@@ -208,6 +208,11 @@ func NewService() (svc *Service, err error) {
 	if err != nil {
 		return nil, err
 	}
+	// Before anything reads a USB template: a device set up before the USB
+	// identity's defaults changed still has the old strings stored, and the
+	// stored template is what the startup deploy presents to the host. See
+	// usb_identity_migration.go.
+	migrateStoredUSBIdentity(svc.SubSysDataStore)
 
 	svc.SubSysEvent = NewEventManager(20)
 
