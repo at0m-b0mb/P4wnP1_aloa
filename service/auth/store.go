@@ -195,8 +195,8 @@ func (s *Store) SetPassword(username, password string) error {
 	if username == "" {
 		return errors.New("auth: username is empty")
 	}
-	if username == LocalUsername {
-		return fmt.Errorf("auth: %q is reserved for the device's own scripts", LocalUsername)
+	if username == LocalUsername || username == PanelUsername {
+		return fmt.Errorf("auth: %q is reserved for the device's own credentials", username)
 	}
 	if len(password) < MinPasswordLength {
 		return ErrWeakPassword

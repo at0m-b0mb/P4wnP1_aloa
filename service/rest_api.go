@@ -202,6 +202,16 @@ const allowedHostEnv = "P4WNP1_ALLOWED_HOSTS"
 // So accepting IP literals, loopback names and mDNS .local names -- and
 // refusing other DNS names -- removes the attack without constraining any
 // legitimate route to the console.
+// deviceHostname is the name the device answers to over mDNS (avahi publishes
+// "<hostname>.local"). A variable so tests can pin it.
+var deviceHostname = func() string {
+	h, _ := os.Hostname()
+	if i := strings.IndexByte(h, '.'); i > 0 {
+		h = h[:i]
+	}
+	return h
+}
+
 func knownHost(host string) bool {
 	if host == "" {
 		return true // HTTP/1.0 and some non-browser clients send no Host
@@ -219,7 +229,11 @@ func knownHost(host string) bool {
 		return true
 	}
 	if strings.HasSuffix(host, ".local") {
-		return true // mDNS; not resolvable from the public DNS
+		// mDNS, but only the device's OWN name. Any .local name used to pass,
+		// so someone on the network who answered mDNS for evil.local could
+		// serve a page, rebind the name to the device, and be same-origin.
+		own := strings.ToLower(strings.TrimSuffix(deviceHostname(), "."))
+		return own != "" && host == own+".local"
 	}
 	for _, extra := range strings.Split(os.Getenv(allowedHostEnv), ",") {
 		if extra = strings.ToLower(strings.TrimSpace(extra)); extra != "" && extra == host {
@@ -309,6 +323,16 @@ func (a *apiHandler) authenticate(w http.ResponseWriter, r *http.Request) (conte
 		apiError(w, http.StatusUnauthorized, "invalid or expired token")
 		return nil, false
 	}
+	// The panel's credential reaches its own RPCs and nothing else: not the
+	// event stream, the method list, the panel mirror, or any RPC that writes
+	// files or runs bash. See auth/panelcred.go.
+	if sess.IsPanel() {
+		name := strings.TrimPrefix(r.URL.Path, "/rpc/")
+		if name == r.URL.Path || !auth.PanelMayCall(name) {
+			apiError(w, http.StatusForbidden, "the panel's credential cannot call this")
+			return nil, false
+		}
+	}
 	ctx := auth.ContextWithSession(r.Context(), sess)
 	ctx = metadata.NewIncomingContext(ctx, metadata.Pairs(auth.MetadataAuthKey, raw))
 	return ctx, true
@@ -344,12 +368,25 @@ func (a *apiHandler) handleRPC(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Authenticated: the body may now take longer than the pre-auth
+	// deadline (see conn_limits.go), but not forever.
+	extendReadDeadline(w, authedBodyReadTimeout)
 	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxAPIBodyBytes))
 	if err != nil {
-		apiError(w, http.StatusRequestEntityTooLarge,
-			fmt.Sprintf("request body exceeds %d bytes", maxAPIBodyBytes))
+		var tooBig *http.MaxBytesError
+		if errors.As(err, &tooBig) {
+			apiError(w, http.StatusRequestEntityTooLarge,
+				fmt.Sprintf("request body exceeds %d bytes", maxAPIBodyBytes))
+		} else {
+			apiError(w, http.StatusBadRequest, "the request body could not be read")
+		}
 		return
 	}
+	// The body is in. Some RPCs legitimately block for minutes (a running
+	// HIDScript, WaitTriggerGroupReceive), and once the body is consumed an
+	// expiring read deadline cancels the request's context -- so lift it
+	// for an authenticated caller rather than cut those off.
+	liftReadDeadline(w)
 
 	out, err := a.bridge.Call(ctx, name, body)
 	if err != nil {
@@ -387,6 +424,11 @@ func (a *apiHandler) handleEvents(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	// Authenticated, and this stream lives as long as the console tab: lift
+	// the pre-auth read deadline (conn_limits.go). Left in place it would
+	// cancel the stream's context when it ran out. The token is re-checked
+	// on every keepalive tick below.
+	liftReadDeadline(w)
 	flusher, ok := w.(http.Flusher)
 	if !ok {
 		apiError(w, http.StatusInternalServerError, "streaming unsupported by this server")

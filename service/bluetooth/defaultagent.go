@@ -46,7 +46,9 @@ func (a *DefaultAgent) RequestPinCode(device dbus.ObjectPath) (pincode string, e
 }
 
 func (a *DefaultAgent) DisplayPinCode(device dbus.ObjectPath, pincode string) *dbus.Error {
-	fmt.Printf("DefaultAgent display pincode called, code: '%s'\n", pincode)
+	// Never the code itself: a one-time pairing secret has no business in the
+	// journal (see RequestPinCode).
+	fmt.Println("DefaultAgent: display pincode called (code not logged)")
 	return nil
 }
 
@@ -79,12 +81,12 @@ func (a *DefaultAgent) RequestPasskey(device dbus.ObjectPath) (passkey uint32, e
 }
 
 func (a *DefaultAgent) DisplayPasskey(device dbus.ObjectPath, passkey uint32, entered uint16) *dbus.Error {
-	fmt.Printf("DefaultAgent display passkey called, passkey: %d\n", passkey)
+	fmt.Println("DefaultAgent: display passkey called (passkey not logged)")
 	return nil
 }
 
 func (a *DefaultAgent) RequestConfirmation(device dbus.ObjectPath, passkey uint32) *dbus.Error {
-	fmt.Printf("DefaultAgent request confirmation called for passkey: %d\n", passkey)
+	fmt.Println("DefaultAgent: request confirmation called (passkey not logged)")
 	// Called when SSP on and
 	// currentCap == AGENT_CAP_DISPLAY_ONLY ||
 	// currentCap == AGENT_CAP_KEYBOARD_DISPLAY ||

@@ -307,6 +307,33 @@ func ConstructEventTriggerGroupReceive(groupName string, value int32) *pb.Event 
 	}
 }
 
+// constructEventTriggerGroupReceiveHops is a group-receive event sent by a
+// trigger's GroupSend action. hops counts how many trigger-driven sends led
+// to it, carried as a fourth value; see groupSendHops. Readers that know only
+// the three-value shape ignore it.
+func constructEventTriggerGroupReceiveHops(groupName string, value int32, hops int64) *pb.Event {
+	evt := ConstructEventTriggerGroupReceive(groupName, value)
+	evt.Values = append(evt.Values, &pb.EventValue{Val: &pb.EventValue_Tint64{Tint64: hops}})
+	return evt
+}
+
+// groupSendHops returns how many trigger-driven group sends produced evt: 0
+// for any event that is not a group-receive, and for one sent from outside the
+// trigger engine (the API, the CLI).
+func groupSendHops(evt *pb.Event) int64 {
+	if evt == nil || evt.Type != common_web.EVT_TRIGGER || len(evt.Values) < 4 {
+		return 0
+	}
+	if common_web.EvtTriggerType(evt.Values[0].GetTint64()) != common_web.TRIGGER_EVT_TYPE_GROUP_RECEIVE {
+		return 0
+	}
+	h, ok := evt.Values[3].Val.(*pb.EventValue_Tint64)
+	if !ok || h.Tint64 < 0 {
+		return 0
+	}
+	return h.Tint64
+}
+
 func ConstructEventTriggerGpioIn(gpioName string, level bool) *pb.Event {
 	return &pb.Event{
 		Type: common_web.EVT_TRIGGER,

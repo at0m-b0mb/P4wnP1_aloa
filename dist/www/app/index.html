@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="light dark">
 <title>P4wnP1 A.L.O.A.</title>
-<link rel="icon" href="favicon.svg?v=34" type="image/svg+xml">
+<link rel="icon" href="favicon.svg?v=35" type="image/svg+xml">
 
 <!-- Everything is served from the device. It is routinely operated with no
      internet route at all, so a CDN reference would mean a broken console
@@ -13,24 +13,13 @@
 <!-- ?v= is bumped whenever these files change: the console is updated in
      place on a device an operator reaches over USB or its own access point,
      and a stale cached bundle talking to a new API is a confusing failure. -->
-<link rel="stylesheet" href="fonts/fonts.css?v=34">
-<link rel="stylesheet" href="css/tokens.css?v=34">
-<link rel="stylesheet" href="css/app.css?v=34">
+<link rel="stylesheet" href="fonts/fonts.css?v=35">
+<link rel="stylesheet" href="css/tokens.css?v=35">
+<link rel="stylesheet" href="css/app.css?v=35">
 
 <!-- Set the theme before first paint so a dark-mode operator does not get a
      white flash. Reads the stored *choice*; 'auto' resolves against the OS. -->
-<script>
-(function () {
-  try {
-    var c = localStorage.getItem('p4wnp1.theme') || 'auto';
-    var dark = c === 'dark' || (c === 'auto' &&
-      window.matchMedia('(prefers-color-scheme: dark)').matches);
-    document.documentElement.setAttribute('data-theme', dark ? 'dark' : 'light');
-  } catch (e) {
-    document.documentElement.setAttribute('data-theme', 'light');
-  }
-})();
-</script>
+<script src="js/theme-boot.js?v=35"></script>
 </head>
 <body>
 <div id="root">
@@ -38,22 +27,22 @@
 </div>
 <div class="toasts" id="toasts" aria-live="polite"></div>
 
-<script src="js/ui.js?v=34"></script>
-<script src="js/api.js?v=34"></script>
-<script src="js/app.js?v=34"></script>
+<script src="js/ui.js?v=35"></script>
+<script src="js/api.js?v=35"></script>
+<script src="js/app.js?v=35"></script>
 <!-- The pages the original client had and this console was missing. Each
      assigns one property onto Views, which app.js declares as a top-level
      const -- so these MUST come after it or the assignment is a
      ReferenceError. They run before DOMContentLoaded, which is when app.js
      boots and first reads NAV, so every view is registered in time. -->
-<script src="js/view-network.js?v=34"></script>
-<script src="js/view-bluetooth.js?v=34"></script>
-<script src="js/view-storage.js?v=34"></script>
-<script src="js/view-system.js?v=34"></script>
-<script src="js/view-wifi.js?v=34"></script>
-<script src="js/view-templates.js?v=34"></script>
+<script src="js/view-network.js?v=35"></script>
+<script src="js/view-bluetooth.js?v=35"></script>
+<script src="js/view-storage.js?v=35"></script>
+<script src="js/view-system.js?v=35"></script>
+<script src="js/view-wifi.js?v=35"></script>
+<script src="js/view-templates.js?v=35"></script>
 <!-- Not a page. Registers the Ctrl/Cmd-K command palette and must come last,
      because it reads NAV, Views and go() from app.js at load time. -->
-<script src="js/palette.js?v=34"></script>
+<script src="js/palette.js?v=35"></script>
 </body>
 </html>

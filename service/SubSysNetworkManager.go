@@ -134,6 +134,20 @@ func (nim *NetworkInterfaceManager) ReDeploy() (err error) {
 }
 
 func (nim *NetworkInterfaceManager) DeploySettings(settings *pb.EthernetInterfaceSettings) (err error) {
+	if settings == nil {
+		return errors.New("no interface settings given")
+	}
+	// Validate the DHCP server settings BEFORE anything is torn down. They
+	// used to be checked only when the dnsmasq config was written, which is
+	// after the running DHCP server was stopped and the address replaced --
+	// so a refused setting (say a callback script outside the script folder)
+	// still cost the host its link to the device.
+	if settings.Mode == pb.EthernetInterfaceSettings_DHCP_SERVER && settings.DhcpServerSettings != nil {
+		if err := validateDHCPServerSettings(settings.DhcpServerSettings); err != nil {
+			return err
+		}
+	}
+
 	//Get Interface
 	iface, err := net.InterfaceByName(settings.Name)
 	if err != nil {

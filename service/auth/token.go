@@ -182,7 +182,7 @@ func (s *Sessions) List(currentToken string) []SessionInfo {
 			Username:      sess.Username,
 			IssuedAt:      sess.IssuedAt.Unix(),
 			ExpiresAt:     sess.Expires.Unix(),
-			IsLocalScript: sess.Username == LocalUsername,
+			IsLocalScript: sess.Username == LocalUsername || sess.Username == PanelUsername,
 			IsCurrent:     tok != "" && tok == currentToken,
 		})
 	}

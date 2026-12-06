@@ -1,16 +1,108 @@
 # changelog
 
-## v0.9.1 -- 2026-12-06 -- installs as a package beside the OS, and a signed-in session is no longer root
+## v0.9.2 -- 2026-12-06 -- the panel's key opens only the panel's doors
+
+A security review of the engine, the CardputerZero panel and the packaging
+between them. The largest finding: the panel's copy of the engine credential
+was the full-power local token, so any program running as the device's user
+(another store app, a browser exploit, a script) could read it and run
+anything as root through the API. Everything below is fixed and tested; what
+is not fixed is listed at the end.
+
+A signed-in console session is still root on purpose (it runs payloads and
+reflexes as root). **Guard the console password and keep the console off
+networks you do not trust.**
+
+### The panel's credential is limited to what the panel does
+
+- **A new panel token, `/run/p4wnp1/panel.token`.** It reaches the 37 RPCs the
+  panel uses and nothing else: no file writes, no bash, no event stream, no
+  method list, no panel mirror, no session list or revoke. The handoff now
+  copies THIS token to the user, never `local.token`, which stays root's
+  alone. Both are re-issued when sessions are revoked.
+
+### The web console
+
+- **A Content-Security-Policy** (`script-src 'self'`, `frame-ancestors
+  'none'`, `object-src 'none'`, `base-uri 'none'`), plus `X-Frame-Options:
+  DENY`, `nosniff` and `Referrer-Policy: no-referrer`. The one inline script
+  (the theme boot) moved to its own file so the policy needs no exception.
+  Console assets are `?v=35`.
+- **No directory listings** of the console's folders.
+- **Only the device's own `.local` name is accepted.** Any `*.local` used to
+  pass the Host check, so a machine on the network that answered mDNS for a
+  name of its own could serve a page and rebind it to the device.
+- **The auth endpoints' answers are not cached** (`Cache-Control: no-store`).
+- **Typing in a dialog or on a button no longer triggers page shortcuts.**
+
+### The engine
+
+- **The DHCP server's lease script is confined to the scripts folder**, like
+  trigger scripts. Any absolute path used to be written into dnsmasq's config,
+  and dnsmasq runs it as root on every lease.
+- **DHCP settings are checked before the interface is torn down.** A bad
+  setting used to take the interface down first and then fail.
+- **Connections that never finish are cut off.** Every request gets 15 s to
+  arrive before it has signed in; each listener takes at most 128 connections;
+  the service may run at most 512 tasks. A peer that sent headers and then
+  trickled a body (or nothing) used to hold a socket and a goroutine in this
+  root process for as long as it liked.
+- **The LCD mirror is refused while the first-boot password is waiting** to be
+  shown on the panel (409), and the engine only talks to a panel socket owned
+  by a user who is running `/usr/bin/p4wnp1_panel`.
+- **A trigger group that sends to itself stops after 8 hops** (and 64 sends in
+  flight), instead of looping until the engine fell over.
+- **Bluetooth pairing codes are no longer written to the log.**
+
+### The CardputerZero panel and its package (p4wnp1-panel 0.9.2)
+
+- Environment overrides (API address, token path, install command, ...) are
+  honoured only by the desktop simulator, never by the device build.
+- The engine installer runs with a fixed PATH, locale and directory; holds the
+  manifest's package names to Debian's rule; never lets apt remove anything;
+  and no longer finishes another package's interrupted install as root (it
+  stops and says so).
+- The password typed on the setup card is never in the screenshot, the remote
+  mirror or remote keys; its buffer is wiped and not copied; the child gets no
+  other open file descriptors.
+- Answers from the engine are capped at 1 MB and never go through a proxy.
+- Screenshots are written 0600, never followed through a symlink, never to
+  `/tmp`.
+- The first-run password is wiped from memory, and from the screen's labels,
+  when the walkthrough closes.
+- The hotspot helper only trusts a root-owned config file, and only counts
+  root's hostapd.
+- Install and removal can no longer hang on a user session that does not
+  answer.
+
+### Not fixed (known)
+
+- The console is reachable on every interface the engine serves, home Wi-Fi
+  included, over plain HTTP.
+- 128 connection slots can still be held by a peer cycling connections; a
+  signed-in gRPC connection may idle for 15 minutes.
+- A loop that goes through a bash script calling `P4wnP1_cli`, or through a
+  template deploy, is not counted by the hop limit.
+- Any local user can start the real panel binary under their own account;
+  the mirror check cannot tell that apart from the panel.
+
+## v0.9.1 -- 2026-12-06 -- installs as a package beside the OS, and four ways out of the console are closed
 
 v0.9.0 assumed it owned the whole device. This release is the one the
 CardputerZero panel installs as an ordinary Debian package on a stock OS, and
 most of it is what that exposed: an engine that took the Wi-Fi from
 NetworkManager at boot, a first boot that rotated the owner's root password and
 SSH host keys, and several API inputs a signed-in session could use to make
-root read or write files it chose. Existing installs update in place with
+root read or write files outside the folders it is given. Existing installs update in place with
 `p4wnp1-update`; the images are still v0.9.0's (flash one, then update).
 
-### A signed-in session could reach root (fixed)
+### Four ways out of the console's folders (fixed)
+
+A signed-in console session is still root on purpose: it runs bash payloads
+and reflexes as root, which is what the tool is for. **Guard the console
+password and keep the console off networks you do not trust.** What changed is
+that these inputs could reach files and configuration beyond what the console
+is meant to touch:
 
 - **Mass storage served any file.** `umsBackingPath` honoured absolute paths
   and `../`, so a console session could hand the USB host `/etc/shadow` or the

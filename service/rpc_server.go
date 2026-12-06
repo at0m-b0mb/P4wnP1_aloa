@@ -14,6 +14,7 @@ import (
 	"github.com/mame82/P4wnP1_aloa/service/auth"
 	"github.com/mame82/P4wnP1_aloa/service/bluetooth"
 	"golang.org/x/net/context"
+	"golang.org/x/net/netutil"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/keepalive"
@@ -1719,6 +1720,9 @@ func (srv *server) StartRpcServerAndWeb(host string, gRPCPort string, webPort st
 	if err != nil {
 		log.Fatalf("failed to listen: %v", err)
 	}
+	// Cap simultaneous connections. MaxConcurrentStreams bounds one
+	// connection; this bounds how many a peer may open (conn_limits.go).
+	lis = netutil.LimitListener(lis, maxGRPCConns)
 
 	// run gRPC server in go routine
 	go func() {
@@ -1811,8 +1815,9 @@ func (srv *server) StartRpcServerAndWeb(host string, gRPCPort string, webPort st
 	// So: no-cache on HTML (revalidate every time, cheap -- it is 4KB on a
 	// link to a device in your hand), and leave the versioned assets alone
 	// so they still cache properly.
-	rawFileServer := http.FileServer(http.Dir(absWebRoot))
+	rawFileServer := http.FileServer(noListingFS{http.Dir(absWebRoot)})
 	fileServer := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		setConsoleSecurityHeaders(w.Header())
 		p := r.URL.Path
 		if p == "" || strings.HasSuffix(p, "/") || strings.HasSuffix(p, ".html") {
 			w.Header().Set("Cache-Control", "no-cache, must-revalidate")
@@ -1860,17 +1865,72 @@ func (srv *server) StartRpcServerAndWeb(host string, gRPCPort string, webPort st
 	// methods directly by reflection, so the gRPC interceptor chain does NOT
 	// run for requests arriving over /api/v1/ -- without this, a panic in any
 	// RPC reached from the web console ends the process.
+	//
+	// withRequestReadDeadline is outermost: every request, whatever it turns
+	// out to be, gets a read deadline on its connection before any handler
+	// runs, and only an authenticated long-lived route lifts it. See
+	// conn_limits.go for why ReadHeaderTimeout alone left a pre-auth peer
+	// able to hold a socket forever.
 	http_srv := &http.Server{
 		Addr:              listen_address_web, //listen on port 80 with webservice
-		Handler:           RecoverHandler(http.HandlerFunc(http_handler)),
+		Handler:           withRequestReadDeadline(RecoverHandler(http.HandlerFunc(http_handler))),
 		ReadHeaderTimeout: 5 * time.Second,
 		IdleTimeout:       120 * time.Second,
 	}
+	lis_web, err := net.Listen("tcp", listen_address_web)
+	if err != nil {
+		log.Fatalf("failed to listen: %v", err)
+	}
+	lis_web = netutil.LimitListener(lis_web, maxHTTPConns)
 
 	go func() {
-		if err_http := http_srv.ListenAndServe(); err_http != nil {
+		if err_http := http_srv.Serve(lis_web); err_http != nil {
 			log.Fatal(err_http)
 		}
 	}()
 	log.Printf("P4wnP1 gRPC-web server listening on %s", http_srv.Addr)
+}
+
+// consoleCSP is the console's whole policy: everything from the device itself,
+// no inline script (the theme bootstrap is its own file for that reason), no
+// framing. 'unsafe-inline' for styles only, because ui.js's h() sets style
+// attributes; blob: images for the live panel screen.
+const consoleCSP = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; " +
+	"img-src 'self' blob: data:; font-src 'self'; connect-src 'self'; object-src 'none'; " +
+	"base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
+
+// setConsoleSecurityHeaders hardens every static console response. The console
+// drives a root service (HID injection, gadget deploys, Wi-Fi), so a framed
+// copy under a decoy page is a real clickjacking target, and a future
+// injection sink should meet a policy rather than a blank page.
+func setConsoleSecurityHeaders(h http.Header) {
+	h.Set("Content-Security-Policy", consoleCSP)
+	h.Set("X-Frame-Options", "DENY")
+	h.Set("X-Content-Type-Options", "nosniff")
+	h.Set("Referrer-Policy", "no-referrer")
+}
+
+// noListingFS serves files and directories that have an index.html, and
+// nothing else: http.FileServer otherwise lists any directory's contents.
+type noListingFS struct{ fs http.FileSystem }
+
+func (n noListingFS) Open(name string) (http.File, error) {
+	f, err := n.fs.Open(name)
+	if err != nil {
+		return nil, err
+	}
+	st, err := f.Stat()
+	if err != nil {
+		f.Close()
+		return nil, err
+	}
+	if st.IsDir() {
+		idx, err := n.fs.Open(strings.TrimSuffix(name, "/") + "/index.html")
+		if err != nil {
+			f.Close()
+			return nil, os.ErrNotExist
+		}
+		idx.Close()
+	}
+	return f, nil
 }

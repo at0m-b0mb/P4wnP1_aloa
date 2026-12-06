@@ -14,6 +14,7 @@ import (
 	"github.com/mame82/P4wnP1_aloa/service/util"
 	"os"
 	"sync"
+	"sync/atomic"
 )
 
 var (
@@ -333,7 +334,31 @@ func (tam *TriggerActionManager) executeAction(evt *pb.Event, ta *pb.TriggerActi
 		// which never loss-drops -- so two triggers that send to each other's
 		// group filled the queue and froze the event system, and with it
 		// every RPC that emits a state-change event.
-		go tam.executeActionGroupSend(evt, ta, tt, at, actionType.GroupSend)
+		//
+		// Being in a goroutine only stopped the freeze. A trigger on group g
+		// that sends to g -- or two triggers that send to each other -- then
+		// looped forever, and two triggers fanning out on the same group grew
+		// goroutines without bound. Each trigger-driven send now carries a hop
+		// count and is dropped past maxGroupSendHops, which covers indirect
+		// cycles too; and no more than maxGroupSendInFlight sends may be
+		// waiting on the event queue at once, which bounds a fan-out inside
+		// those hops.
+		hops := groupSendHops(evt) + 1
+		if hops > maxGroupSendHops {
+			fmt.Printf("Trigger group send to '%s' (%d) dropped: %d trigger-driven sends in a row, a trigger loop?\n",
+				actionType.GroupSend.GroupName, actionType.GroupSend.Value, hops)
+			return nil
+		}
+		if atomic.AddInt32(&groupSendInFlight, 1) > maxGroupSendInFlight {
+			atomic.AddInt32(&groupSendInFlight, -1)
+			fmt.Printf("Trigger group send to '%s' (%d) dropped: %d sends already pending\n",
+				actionType.GroupSend.GroupName, actionType.GroupSend.Value, maxGroupSendInFlight)
+			return nil
+		}
+		go func(action *pb.ActionGroupSend) {
+			defer atomic.AddInt32(&groupSendInFlight, -1)
+			tam.executeActionGroupSend(evt, ta, tt, at, action, hops)
+		}(actionType.GroupSend)
 	case *pb.TriggerAction_GpioOut:
 		tam.executeActionGPIOOut(evt, ta, tt, at, actionType.GpioOut)
 	}
@@ -405,7 +430,17 @@ func (tam *TriggerActionManager) executeActionGPIOOut(evt *pb.Event, ta *pb.Trig
 	tam.rootSvc.SubSysGpio.FireGpioAction(action)
 }
 
-func (tam *TriggerActionManager) executeActionGroupSend(evt *pb.Event, ta *pb.TriggerAction, tt triggerType, at actionType, action *pb.ActionGroupSend) {
+// maxGroupSendHops is how many trigger-driven group sends may follow one
+// another before the next is dropped. No sane trigger set chains this deep.
+const maxGroupSendHops = 8
+
+// maxGroupSendInFlight caps group sends waiting to be emitted at once.
+const maxGroupSendInFlight = 64
+
+// groupSendInFlight counts group sends between executeAction and Emit.
+var groupSendInFlight int32
+
+func (tam *TriggerActionManager) executeActionGroupSend(evt *pb.Event, ta *pb.TriggerAction, tt triggerType, at actionType, action *pb.ActionGroupSend, hops int64) {
 	triggerName := triggerTypeString[tt]
 	actionName := actionTypeString[at]
 
@@ -413,22 +448,22 @@ func (tam *TriggerActionManager) executeActionGroupSend(evt *pb.Event, ta *pb.Tr
 	value := action.Value
 	fmt.Printf("Trigger '%s' fired -> executing action '%s' ('%s': %d)\n", triggerName, actionName, groupName, value)
 
-	tam.rootSvc.SubSysEvent.Emit(ConstructEventTriggerGroupReceive(groupName, value))
+	tam.rootSvc.SubSysEvent.Emit(constructEventTriggerGroupReceiveHops(groupName, value, hops))
 }
 
 // jsStringLiteral renders s as a JavaScript string literal, quotes included,
 // safe to concatenate into source.
 //
-// WHY THIS EXISTS
+// # WHY THIS EXISTS
 //
 // executeActionStartHidScript builds a preamble of `var NAME='value';` lines and
 // glues it onto the front of the operator's HIDScript. Every one of those values
 // used to be interpolated with a bare fmt.Sprintf("'%s'"), and two of them come
 // from a party the operator has not authenticated:
 //
-//   DHCP_LEASE_HOST  the client's own DHCP option 12, chosen by the client
-//   SSH_LOGIN_USER   the username from an SSH login event -- an ATTEMPT is
-//                    enough, so this does not even require associating
+//	DHCP_LEASE_HOST  the client's own DHCP option 12, chosen by the client
+//	SSH_LOGIN_USER   the username from an SSH login event -- an ATTEMPT is
+//	                 enough, so this does not even require associating
 //
 // A hostname of
 //

@@ -288,6 +288,14 @@ func (s *Service) Start() (context.Context, context.CancelFunc) {
 		log.Printf("auth: issued local script credential at %s (root-only)", auth.LocalTokenPath)
 		go s.SubSysAuth.KeepLocalTokenFresh(auth.LocalTokenPath, s.Ctx.Done())
 	}
+	// The CardputerZero panel's credential: narrower than the local one,
+	// because a copy of it lives in the desktop user's home. See
+	// service/auth/panelcred.go.
+	if err := s.SubSysAuth.ProvisionPanelToken(auth.PanelTokenPath); err != nil {
+		log.Printf("WARNING: auth: could not issue the panel credential: %v", err)
+	} else {
+		go s.SubSysAuth.KeepPanelTokenFresh(auth.PanelTokenPath, s.Ctx.Done())
+	}
 
 	log.Println("Starting TriggerAction event listener ...")
 	s.SubSysTriggerActions.Start()
@@ -468,6 +476,9 @@ func (s *Service) Stop() {
 		safeStop("local credential", func() {
 			if err := s.SubSysAuth.RemoveLocalToken(); err != nil {
 				log.Printf("WARNING: auth: could not remove %s: %v", auth.LocalTokenPath, err)
+			}
+			if err := s.SubSysAuth.RemovePanelToken(); err != nil {
+				log.Printf("WARNING: auth: could not remove %s: %v", auth.PanelTokenPath, err)
 			}
 			s.SubSysAuth.Close()
 		})

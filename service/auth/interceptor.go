@@ -23,6 +23,9 @@ func UnaryInterceptor(m *Manager) grpc.UnaryServerInterceptor {
 		if err != nil {
 			return nil, err
 		}
+		if sess.IsPanel() && !PanelMayCall(methodName(info.FullMethod)) {
+			return nil, status.Error(codes.PermissionDenied, "the panel's credential cannot call "+methodName(info.FullMethod))
+		}
 		return handler(ContextWithSession(ctx, sess), req)
 	}
 }
@@ -65,6 +68,9 @@ func StreamInterceptor(m *Manager) grpc.StreamServerInterceptor {
 		sess, tok, err := authFromMetadataWithToken(ss.Context(), m)
 		if err != nil {
 			return err
+		}
+		if sess.IsPanel() {
+			return status.Error(codes.PermissionDenied, "the panel's credential cannot open streams")
 		}
 
 		// Cancelling this context is what tears the stream down: EventListen
@@ -142,3 +148,11 @@ type wrappedServerStream struct {
 }
 
 func (w *wrappedServerStream) Context() context.Context { return w.ctx }
+
+// methodName is the last element of a gRPC full method ("/pkg.Svc/Method").
+func methodName(full string) string {
+	if i := strings.LastIndexByte(full, '/'); i >= 0 {
+		return full[i+1:]
+	}
+	return full
+}

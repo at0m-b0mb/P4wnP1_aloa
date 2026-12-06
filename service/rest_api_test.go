@@ -78,7 +78,16 @@ func TestBridgeCoversTheRealService(t *testing.T) {
 	}
 }
 
+// pinHostname makes the device answer to p4wnp1.local for one test.
+func pinHostname(t *testing.T, name string) {
+	t.Helper()
+	old := deviceHostname
+	deviceHostname = func() string { return name }
+	t.Cleanup(func() { deviceHostname = old })
+}
+
 func TestSameOriginPolicy(t *testing.T) {
+	pinHostname(t, "p4wnp1")
 	cases := []struct {
 		name, origin, host string
 		want               bool
@@ -196,6 +205,7 @@ func TestRecordingWriterForwardsInterfaces(t *testing.T) {
 // browser sends Origin and Host that match, so the origin check passes. That
 // was confirmed against a running service before this guard existed.
 func TestKnownHostAcceptsEveryRouteToTheDevice(t *testing.T) {
+	pinHostname(t, "p4wnp1")
 	for _, h := range []string{
 		"172.16.0.1:8000",   // USB ethernet, the primary route
 		"172.24.0.1:8000",   // the device's own access point
@@ -214,7 +224,10 @@ func TestKnownHostAcceptsEveryRouteToTheDevice(t *testing.T) {
 }
 
 func TestKnownHostRejectsRebindableNames(t *testing.T) {
+	pinHostname(t, "p4wnp1")
 	for _, h := range []string{
+		"evil.local:8000",   // any other mDNS name: rebindable by a LAN peer
+		"p4wnp1.evil.local", // the device's name as a prefix is not its name
 		"evil.example:8000",
 		"rebind.attacker.com",
 		"172.16.0.1.evil.example", // looks like the device, is not

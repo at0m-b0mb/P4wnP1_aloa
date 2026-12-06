@@ -89,9 +89,15 @@ func (m *Manager) ProvisionLocalToken(path string) error {
 // authenticate to itself until the next refresh, which is the outage the local
 // credential exists to prevent.
 func (m *Manager) provisionLocalTokenLocked(path string) error {
-	sess, err := m.Sessions.Mint(LocalUsername, m.ttl)
+	return m.provisionCredLocked(&m.local, LocalUsername, path)
+}
+
+// provisionCredLocked mints a session for username, writes it to path and
+// revokes the one st held before. The caller holds st.mu (see above).
+func (m *Manager) provisionCredLocked(st *localTokenState, username, path string) error {
+	sess, err := m.Sessions.Mint(username, m.ttl)
 	if err != nil {
-		return fmt.Errorf("mint local session: %w", err)
+		return fmt.Errorf("mint %s session: %w", username, err)
 	}
 	if err := writeTokenFile(path, sess.Token); err != nil {
 		// Don't leave an unreachable session in the map.
@@ -99,9 +105,9 @@ func (m *Manager) provisionLocalTokenLocked(path string) error {
 		return err
 	}
 
-	previous := m.local.token
-	m.local.token = sess.Token
-	m.local.path = path
+	previous := st.token
+	st.token = sess.Token
+	st.path = path
 
 	if previous != "" {
 		m.Sessions.Revoke(previous)
@@ -156,14 +162,17 @@ func writeTokenFile(path, tok string) error {
 // would have failed Unauthenticated, which is precisely the outage the local
 // credential exists to prevent.
 func (m *Manager) ReprovisionLocalTokenIfConfigured() {
-	m.local.mu.Lock()
-	defer m.local.mu.Unlock()
-
-	if m.local.path == "" {
-		return // none was ever issued; nothing to repair
-	}
-	if err := m.provisionLocalTokenLocked(m.local.path); err != nil {
-		fmt.Fprintf(os.Stderr, "could not re-issue the local token after revoking sessions: %v\n", err)
+	for _, c := range []struct {
+		st   *localTokenState
+		user string
+	}{{&m.local, LocalUsername}, {&m.panel, PanelUsername}} {
+		c.st.mu.Lock()
+		if c.st.path != "" { // none was ever issued: nothing to repair
+			if err := m.provisionCredLocked(c.st, c.user, c.st.path); err != nil {
+				fmt.Fprintf(os.Stderr, "could not re-issue the %s token after revoking sessions: %v\n", c.user, err)
+			}
+		}
+		c.st.mu.Unlock()
 	}
 }
 
@@ -173,6 +182,10 @@ func (m *Manager) ReprovisionLocalTokenIfConfigured() {
 // Half the TTL, not the whole of it, so the token on disk is always valid
 // for at least ttl/2 more and a script never races the refresh.
 func (m *Manager) KeepLocalTokenFresh(path string, stop <-chan struct{}) {
+	m.keepFresh(func() error { return m.ProvisionLocalToken(path) }, stop)
+}
+
+func (m *Manager) keepFresh(provision func() error, stop <-chan struct{}) {
 	interval := m.ttl / 2
 	if interval <= 0 {
 		interval = DefaultSessionTTL / 2
@@ -182,10 +195,10 @@ func (m *Manager) KeepLocalTokenFresh(path string, stop <-chan struct{}) {
 	for {
 		select {
 		case <-t.C:
-			if err := m.ProvisionLocalToken(path); err != nil {
+			if err := provision(); err != nil {
 				// Not fatal: the existing token stays valid until its
 				// own expiry, and the next tick tries again.
-				fmt.Fprintf(os.Stderr, "could not refresh local token: %v\n", err)
+				fmt.Fprintf(os.Stderr, "could not refresh a local token: %v\n", err)
 			}
 		case <-stop:
 			return
@@ -195,13 +208,15 @@ func (m *Manager) KeepLocalTokenFresh(path string, stop <-chan struct{}) {
 
 // RemoveLocalToken revokes the session and deletes the file. Safe to call
 // when none was provisioned.
-func (m *Manager) RemoveLocalToken() error {
-	m.local.mu.Lock()
-	tok := m.local.token
-	path := m.local.path
-	m.local.token = ""
-	m.local.path = ""
-	m.local.mu.Unlock()
+func (m *Manager) RemoveLocalToken() error { return m.removeCred(&m.local) }
+
+func (m *Manager) removeCred(st *localTokenState) error {
+	st.mu.Lock()
+	tok := st.token
+	path := st.path
+	st.token = ""
+	st.path = ""
+	st.mu.Unlock()
 
 	if tok != "" {
 		m.Sessions.Revoke(tok)

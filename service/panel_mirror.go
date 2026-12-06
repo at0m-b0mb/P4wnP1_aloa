@@ -67,9 +67,74 @@ var lcdPanelGlob = "/run/user/*/p4wnp1_panel/mirror.sock"
 // root, and a system account has no business answering here). Tests lower it.
 var lcdPanelMinUID uint32 = 1000
 
+// lcdPanelExe is the binary a process must be running for its socket to be
+// trusted as the CardputerZero panel, and lcdProcRoot is where to look for
+// running processes. Variables for tests.
+var (
+	lcdPanelExe = cardputerPanelBinary
+	lcdProcRoot = "/proc"
+)
+
 type panelTarget struct {
 	kind string // "oled", "lcd" or "none"
 	path string
+}
+
+// lcdPanelUIDs returns the effective uids of every running process whose
+// executable is the panel app. A socket in /run/user/<uid>/ is only the panel
+// if a panel process runs as that uid: the ownership checks in findPanel
+// stop one user standing in for ANOTHER user's panel, but any login user
+// could otherwise bind the path in their own runtime directory and answer
+// as the panel -- receiving every key the console sends and choosing what the
+// console shows. The service runs as root, so it can read every /proc/<pid>/exe.
+//
+// An exe that reads "<path> (deleted)" is still accepted: after a package
+// upgrade the panel that is running is the binary that USED to be at that
+// path, until it restarts, and only root could have put it there.
+func lcdPanelUIDs() map[uint32]bool {
+	uids := map[uint32]bool{}
+	entries, err := os.ReadDir(lcdProcRoot)
+	if err != nil {
+		return uids
+	}
+	for _, e := range entries {
+		if _, err := strconv.ParseUint(e.Name(), 10, 32); err != nil {
+			continue
+		}
+		dir := filepath.Join(lcdProcRoot, e.Name())
+		exe, err := os.Readlink(filepath.Join(dir, "exe"))
+		if err != nil || (exe != lcdPanelExe && exe != lcdPanelExe+" (deleted)") {
+			continue
+		}
+		if uid, ok := procEffectiveUID(filepath.Join(dir, "status")); ok {
+			uids[uid] = true
+		}
+	}
+	return uids
+}
+
+// procEffectiveUID reads the effective uid from a /proc/<pid>/status file:
+// the second field of its "Uid:" line (real, effective, saved, filesystem).
+func procEffectiveUID(statusPath string) (uint32, bool) {
+	b, err := os.ReadFile(statusPath)
+	if err != nil {
+		return 0, false
+	}
+	for _, line := range strings.Split(string(b), "\n") {
+		if !strings.HasPrefix(line, "Uid:") {
+			continue
+		}
+		f := strings.Fields(strings.TrimPrefix(line, "Uid:"))
+		if len(f) < 2 {
+			return 0, false
+		}
+		uid, err := strconv.ParseUint(f[1], 10, 32)
+		if err != nil {
+			return 0, false
+		}
+		return uint32(uid), true
+	}
+	return 0, false
 }
 
 func findPanel() panelTarget {
@@ -77,6 +142,7 @@ func findPanel() panelTarget {
 		return panelTarget{"oled", panelSocket}
 	}
 	matches, _ := filepath.Glob(lcdPanelGlob)
+	var running map[uint32]bool // scanned once, and only if a socket is there
 	for _, m := range matches {
 		fi, err := os.Lstat(m)
 		if err != nil || fi.Mode()&os.ModeSocket == 0 {
@@ -92,10 +158,38 @@ func findPanel() panelTarget {
 		if uid, err := strconv.ParseUint(filepath.Base(filepath.Dir(filepath.Dir(m))), 10, 32); err == nil && uint32(uid) != st.Uid {
 			continue
 		}
+		// And the panel app itself must be running as that user.
+		if running == nil {
+			running = lcdPanelUIDs()
+		}
+		if !running[st.Uid] {
+			continue
+		}
 		return panelTarget{"lcd", m}
 	}
 	return panelTarget{"none", ""}
 }
+
+// lcdFirstbootCredsPath is the first-boot credential handoff. While it exists
+// the panel's first-run walkthrough may be showing (or about to show) the
+// admin, SSH and Wi-Fi passwords. A variable for tests.
+var lcdFirstbootCredsPath = oled.FirstRunFile
+
+// lcdSecretPending reports whether the first-boot credentials have not yet
+// been acknowledged and erased. Anything but a clean "does not exist" counts
+// as pending: this guards a password, so it fails closed.
+func lcdSecretPending() bool {
+	_, err := os.Lstat(lcdFirstbootCredsPath)
+	return err == nil || !os.IsNotExist(err)
+}
+
+// errLCDSecretPending is the engine's own refusal to mirror or drive the
+// CardputerZero panel while the first-boot credentials are pending. The OLED
+// path has the daemon's secret guard; the LCD path trusted the panel app's
+// NO answer and nothing else, and KEY had no guard at all -- so a remote
+// session could step the walkthrough onto a password screen. 409 like the
+// daemon's own refusal: nothing is broken.
+var errLCDSecretPending = errPanelWithheld{"the panel is not mirrored until the first-boot credentials have been acknowledged on the device"}
 
 // lcdKeyName reports whether name is a key the CardputerZero panel takes:
 // a named key, or one printable ASCII character. The panel checks again; this
@@ -284,6 +378,10 @@ func (a *apiHandler) handlePanelImage(w http.ResponseWriter, r *http.Request) {
 	var pngBytes []byte
 	switch t := findPanel(); t.kind {
 	case "lcd":
+		if lcdSecretPending() {
+			a.panelErr(w, errLCDSecretPending)
+			return
+		}
 		buf, err := panelAskAt(r.Context(), t.path, "SCREEN")
 		if err != nil {
 			a.panelErr(w, err)
@@ -361,6 +459,10 @@ func (a *apiHandler) handlePanelPress(w http.ResponseWriter, r *http.Request) {
 		}
 		if !lcdKeyName(name) {
 			apiError(w, http.StatusBadRequest, "no such key: "+name)
+			return
+		}
+		if lcdSecretPending() {
+			a.panelErr(w, errLCDSecretPending)
 			return
 		}
 		if _, err := panelAskAt(r.Context(), t.path, "KEY "+name); err != nil {

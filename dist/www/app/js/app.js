@@ -2596,6 +2596,11 @@ Views.panel = async function () {
   };
   function onKey(ev) {
     if (ev.target && /^(INPUT|TEXTAREA|SELECT)$/.test(ev.target.tagName)) return;
+    // Enter on a dialog's button (Sign out, Change password) or on any focused
+    // button or link is that control's, not the device's: it used to press
+    // the device's OK key instead, unseen.
+    if (ev.target && ev.target.closest && ev.target.closest('.modal-backdrop, button, a')) return;
+    if (document.querySelector('.modal-backdrop')) return;
     const b = KEYMAP[ev.key];
     if (!b) return;
     ev.preventDefault();
@@ -3013,7 +3018,7 @@ async function sessionsFlow() {
               danger: true,
             });
             if (ok) {
-              if (await guard(() => Api.revokeSession(s.id), 'end that session') !== undefined) {
+              if (await guard(async () => { await Api.revokeSession(s.id); return true; }, 'end that session')) {
                 toast('Session ended.');
               }
             }

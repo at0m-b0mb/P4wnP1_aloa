@@ -66,6 +66,20 @@ RestartSec=5
 #   sudo nsenter -t <pid> -m ls /tmp
 PrivateTmp=yes
 
+# A ceiling on processes and threads for the whole unit: the service's own OS
+# threads plus every child (hostapd, wpa_supplicant, dnsmasq, dhcpcd, and the
+# bash scripts triggers start). Normal operation is a few dozen. Without a
+# ceiling a runaway -- a trigger loop, a script that forks in a loop -- runs the
+# board out of PIDs and takes sshd and the panel down with it; with one, only
+# this unit's new forks fail.
+#
+# There is deliberately NO MemoryMax. The cgroup includes the operator's own
+# trigger scripts, which on this device are often heavyweight tools, and a
+# memory ceiling low enough to protect a 512 MB board is low enough to have
+# the kernel OOM-kill the service in the middle of ordinary use. The kernel's
+# own OOM killer is the lesser evil until there is a measured number to set.
+TasksMax=512
+
 StandardOutput=journal
 StandardError=journal
 

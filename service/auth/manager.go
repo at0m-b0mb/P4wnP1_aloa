@@ -24,6 +24,8 @@ type Manager struct {
 	// scripts. See localcred.go for why it is kept out of Sessions, and why
 	// it belongs here rather than at package scope.
 	local localTokenState
+	// panel is the CardputerZero panel's narrower credential (panelcred.go).
+	panel localTokenState
 
 	// failedLogin serialises the delay on a rejected login. See Login.
 	//

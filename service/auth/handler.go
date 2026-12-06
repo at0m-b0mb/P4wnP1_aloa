@@ -89,16 +89,18 @@ func HTTPHandler(m *Manager) http.Handler {
 // The read also has a deadline. The server sets only ReadHeaderTimeout, so a
 // body could trickle in a byte a minute and hold a goroutine and a socket for
 // as long as the client liked -- before any password is checked, on the one
-// route that has to be reachable without a token. A server-wide ReadTimeout
-// is the wrong tool here: net/http cancels a request's context when that
-// deadline passes, which would cut the console's long-lived event stream and
-// any slow deploy RPC. So the deadline is set for this read alone and lifted
-// once the body is parsed. (A recorder in tests has no deadline to set; the
-// error is ignored there.)
+// route that has to be reachable without a token.
+//
+// The deadline is NOT lifted afterwards. It used to be, in a defer, and that
+// handed the connection back with no deadline at all: net/http then drains
+// whatever body is left after the handler returns, and a peer that sent a
+// valid JSON object followed by a slow trickle held the socket forever. The
+// service's top-level handler sets a per-request deadline as well (see
+// service/conn_limits.go); this one is the auth handler's own, so it does not
+// depend on being mounted behind that. (A recorder in tests has no deadline
+// to set; the error is ignored there.)
 func decodeLimited(w http.ResponseWriter, r *http.Request, dst interface{}) error {
-	rc := http.NewResponseController(w)
-	_ = rc.SetReadDeadline(time.Now().Add(authBodyReadTimeout))
-	defer rc.SetReadDeadline(time.Time{})
+	_ = http.NewResponseController(w).SetReadDeadline(time.Now().Add(authBodyReadTimeout))
 	return json.NewDecoder(http.MaxBytesReader(w, r.Body, maxAuthBodyBytes)).Decode(dst)
 }
 
@@ -110,6 +112,10 @@ const authBodyReadTimeout = 15 * time.Second
 
 func writeJSON(w http.ResponseWriter, status int, body interface{}) {
 	w.Header().Set("Content-Type", "application/json")
+	// Tokens, session lists and identities: nothing here may be stored by a
+	// browser or a proxy.
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(body)
 }
@@ -238,8 +244,11 @@ func handleListSessions(m *Manager, w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusUnauthorized, "no token")
 		return
 	}
-	if _, err := m.ValidateToken(tok); err != nil {
+	if sess, err := m.ValidateToken(tok); err != nil {
 		writeError(w, http.StatusUnauthorized, "unauthenticated")
+		return
+	} else if sess.IsPanel() {
+		writeError(w, http.StatusForbidden, "the panel's credential cannot manage sessions")
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]interface{}{
@@ -266,8 +275,11 @@ func handleRevokeSession(m *Manager, w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusUnauthorized, "no token")
 		return
 	}
-	if _, err := m.ValidateToken(tok); err != nil {
+	if sess, err := m.ValidateToken(tok); err != nil {
 		writeError(w, http.StatusUnauthorized, "unauthenticated")
+		return
+	} else if sess.IsPanel() {
+		writeError(w, http.StatusForbidden, "the panel's credential cannot manage sessions")
 		return
 	}
 	var req revokeSessionRequest

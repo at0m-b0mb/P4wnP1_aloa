@@ -127,7 +127,9 @@ func fakeLCD(t *testing.T, screen []byte, withheld bool) (string, chan string) {
 }
 
 // withLCD makes the fake the only panel: no OLED daemon, and the glob pointing
-// at it. The uid floor is lowered because the test runs as root.
+// at it. The uid floor is lowered because the test runs as root. A panel
+// process is faked as running under the test's own uid (findPanel requires
+// one), and the first-boot credential handoff is pointed at nothing.
 func withLCD(t *testing.T, sock string) {
 	t.Helper()
 	old, oldGlob, oldMin := panelSocket, lcdPanelGlob, lcdPanelMinUID
@@ -135,6 +137,58 @@ func withLCD(t *testing.T, sock string) {
 	lcdPanelGlob = sock
 	lcdPanelMinUID = 0
 	t.Cleanup(func() { panelSocket, lcdPanelGlob, lcdPanelMinUID = old, oldGlob, oldMin })
+	withPanelProcesses(t, fakeProc{uid: uint32(os.Geteuid()), exe: "/usr/bin/p4wnp1_panel"})
+	withFirstbootCreds(t, false)
+}
+
+// fakeProc is one process in a fake /proc.
+type fakeProc struct {
+	uid uint32
+	exe string
+}
+
+// withPanelProcesses points findPanel at a fake /proc holding procs, and
+// sets the panel executable to /usr/bin/p4wnp1_panel.
+func withPanelProcesses(t *testing.T, procs ...fakeProc) {
+	t.Helper()
+	root := t.TempDir()
+	for i, p := range procs {
+		dir := filepath.Join(root, itoa(1000+i))
+		if err := os.Mkdir(dir, 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(p.exe, filepath.Join(dir, "exe")); err != nil {
+			t.Fatal(err)
+		}
+		u := itoa(int(p.uid))
+		status := "Name:\tp4wnp1_panel\nUid:\t" + u + "\t" + u + "\t" + u + "\t" + u + "\nGid:\t0\t0\t0\t0\n"
+		if err := os.WriteFile(filepath.Join(dir, "status"), []byte(status), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Not a process: must be skipped, not trip the scan.
+	if err := os.Mkdir(filepath.Join(root, "self-not-a-pid"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	oldRoot, oldExe := lcdProcRoot, lcdPanelExe
+	lcdProcRoot, lcdPanelExe = root, "/usr/bin/p4wnp1_panel"
+	t.Cleanup(func() { lcdProcRoot, lcdPanelExe = oldRoot, oldExe })
+}
+
+// withFirstbootCreds points the first-boot credential handoff at a temporary
+// path, present or not.
+func withFirstbootCreds(t *testing.T, present bool) string {
+	t.Helper()
+	p := filepath.Join(t.TempDir(), "firstboot-creds")
+	if present {
+		if err := os.WriteFile(p, []byte("WebPass=not-a-real-password\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	old := lcdFirstbootCredsPath
+	lcdFirstbootCredsPath = p
+	t.Cleanup(func() { lcdFirstbootCredsPath = old })
+	return p
 }
 
 func tinyPNG(t *testing.T) []byte {
@@ -294,6 +348,11 @@ func TestFindPanelOwnership(t *testing.T) {
 	t.Cleanup(func() { panelSocket, lcdPanelGlob, lcdPanelMinUID = old, oldGlob, oldMin })
 	panelSocket = "/tmp/definitely-not-a-socket-9f3a"
 	lcdPanelGlob = sock
+	// A panel process for every uid involved, so this test is about the
+	// socket's ownership alone.
+	withPanelProcesses(t,
+		fakeProc{uid: uint32(os.Geteuid()), exe: "/usr/bin/p4wnp1_panel"},
+		fakeProc{uid: 4242, exe: "/usr/bin/p4wnp1_panel"})
 
 	lcdPanelMinUID = 1000 // the test runs as root: a root-owned socket is refused
 	if got := findPanel(); got.kind != "none" {

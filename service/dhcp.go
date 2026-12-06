@@ -8,12 +8,14 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"github.com/mame82/P4wnP1_aloa/common"
 	"github.com/mame82/P4wnP1_aloa/common_web"
 	pb "github.com/mame82/P4wnP1_aloa/proto"
 	"log"
 	"net"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
@@ -214,6 +216,41 @@ func dhcpLeaseFileAllowed(path string) bool {
 	return leaseFileRe.MatchString(path) && !strings.Contains(path, "..")
 }
 
+// dhcpCallbackScriptBase is the only folder a dnsmasq dhcp-script may come
+// from. A variable so tests can point it at a temporary directory.
+var dhcpCallbackScriptBase = common.PATH_BASH_SCRIPTS
+
+// dhcpCallbackScriptPath resolves the API's CallbackScript to the absolute
+// path dnsmasq will run. dnsmasq runs dhcp-script as root on every lease, and
+// any absolute path used to be written straight into its config -- so a
+// signed-in session could have root run any executable on the device. It is
+// now confined the same way trigger bash scripts are: a name under the bash
+// script folder, resolved through safeJoinUnderBase (which also refuses a
+// symlink out of the folder). An absolute path is accepted only if it already
+// lies inside that folder. Empty means no script.
+func dhcpCallbackScriptPath(script string) (string, error) {
+	if script == "" {
+		return "", nil
+	}
+	base := filepath.Clean(dhcpCallbackScriptBase)
+	name := script
+	if filepath.IsAbs(name) {
+		rel, err := filepath.Rel(base, filepath.Clean(name))
+		if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+			return "", fmt.Errorf("DHCP callback script %q is not allowed: it must be a script in %s", script, base)
+		}
+		name = rel
+	}
+	p, err := safeJoinUnderBase(base, name)
+	if err != nil {
+		return "", fmt.Errorf("DHCP callback script %q is not allowed: %v", script, err)
+	}
+	if p == base {
+		return "", fmt.Errorf("DHCP callback script %q is not allowed: it names the script folder itself", script)
+	}
+	return p, nil
+}
+
 // validateDHCPServerSettings refuses anything that would break out of its
 // line in the dnsmasq config. Every field below is written as "key=value\n",
 // so a line break in any of them adds configuration of the caller's choosing
@@ -267,6 +304,9 @@ func validateDHCPServerSettings(s *pb.DHCPServerSettings) error {
 	if s.LeaseFile != "" && !dhcpLeaseFileAllowed(s.LeaseFile) {
 		return fmt.Errorf("DHCP lease file %q is not allowed: it must be /tmp/dnsmasq_<interface>.leases", s.LeaseFile)
 	}
+	if _, err := dhcpCallbackScriptPath(s.CallbackScript); err != nil {
+		return err
+	}
 	return nil
 }
 
@@ -280,8 +320,13 @@ func DHCPCreateConfigFileString(s *pb.DHCPServerSettings) (config string, err er
 		config += fmt.Sprintf("bind-interfaces\n")
 	}
 	config += fmt.Sprintf("port=%d\n", s.ListenPort)
-	if len(s.CallbackScript) > 0 {
-		config += fmt.Sprintf("dhcp-script=%s\n", s.CallbackScript)
+	// Written as the resolved path inside the script folder, never as given.
+	script, err := dhcpCallbackScriptPath(s.CallbackScript)
+	if err != nil {
+		return "", err
+	}
+	if script != "" {
+		config += fmt.Sprintf("dhcp-script=%s\n", script)
 	}
 	if len(s.LeaseFile) > 0 {
 		config += fmt.Sprintf("dhcp-leasefile=%s\n", s.LeaseFile)
