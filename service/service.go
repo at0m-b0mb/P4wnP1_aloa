@@ -328,7 +328,9 @@ func (s *Service) Start() (context.Context, context.CancelFunc) {
 		fmt.Printf("Loading MasterTemplate '%s' for startup ...\n", startupTemplate)
 
 		// Deploy MasterTemplate
-		_, errDeployStartupTemplate := s.SubSysRPC.DeployStoredMasterTemplate(context.Background(), &pb.StringMessage{Msg: startupTemplate})
+		// withBootDeploy: this deploy, and only this one, leaves a radio the OS
+		// holds alone. See wifi_os_held.go.
+		_, errDeployStartupTemplate := s.SubSysRPC.DeployStoredMasterTemplate(withBootDeploy(context.Background()), &pb.StringMessage{Msg: startupTemplate})
 		scriptFallback = startupNeedsFallback(errDeployStartupTemplate)
 
 		var partial *PartialDeployError

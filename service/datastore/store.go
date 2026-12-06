@@ -102,11 +102,14 @@ func (s *Store) Clear() (err error) {
 		return
 	}
 	// ToDo: Other transactions could add/delete keys meanwhile, which should be avoided (without locking the functions accessing badger)
+	// The error is returned now. It used to be dropped, and Restore clears
+	// the live database before copying the backup in: a delete that failed
+	// halfway reported success and left a mix of old and restored keys.
 	err = s.DeleteMulti(keys)
 
 	//s.Db.DropAll()
 
-	return nil
+	return err
 }
 
 // ToDo: Backup and restore could be synchronized to avoid concurrent transactions
@@ -410,22 +413,29 @@ func (s *Store) Delete(key string) (err error) {
 
 func (s *Store) DeleteMulti(keys []string) (err error) {
 	txn := s.Db.NewTransaction(true)
+	defer func() { txn.Discard() }()
 
 	for _, key := range keys {
 		errDel := txn.Delete([]byte(key))
-		if errDel != nil {
-			if err == badger.ErrTxnTooBig {
-				txn.Commit()                    // commit current transaction
-				txn = s.Db.NewTransaction(true) // replace with new transaction
-				txn.Delete([]byte(key))         // add Delete which produced error to new transaction
-			} else {
-				txn.Discard()
+		// Test the DELETE's error. This tested the (always nil) named return
+		// instead, so a transaction that grew too big was never split: the
+		// first ErrTxnTooBig discarded everything queued so far and failed.
+		if errDel == badger.ErrTxnTooBig {
+			if errC := txn.Commit(); errC != nil { // commit current transaction
 				return ErrDelete
 			}
+			txn = s.Db.NewTransaction(true)  // replace with new transaction
+			errDel = txn.Delete([]byte(key)) // add Delete which produced error to new transaction
+		}
+		if errDel != nil {
+			return ErrDelete
 		}
 	}
-	txn.Commit()
-	txn.Discard()
+	// A failed commit means nothing was deleted; saying nil here let Clear
+	// (and so Restore) carry on as if it had been.
+	if errC := txn.Commit(); errC != nil {
+		return ErrDelete
+	}
 	return nil
 }
 

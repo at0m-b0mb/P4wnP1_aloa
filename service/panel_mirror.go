@@ -3,7 +3,9 @@ package service
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"image"
 	"image/color"
@@ -11,8 +13,11 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/mame82/P4wnP1_aloa/oled"
@@ -44,43 +49,160 @@ var panelSocket = oled.MirrorSocket
 // panel rather than queue up.
 const panelDialTimeout = 2 * time.Second
 
-// panelAsk sends one command and returns the payload.
-func panelAsk(cmd string) (payload []byte, err error) {
-	c, err := net.DialTimeout("unix", panelSocket, panelDialTimeout)
+// --- which panel is this? ----------------------------------------------------
+//
+// Two different screens can sit behind the Panel page. The OLED HAT daemon
+// (root, 128x64 1bpp, five-way pad and three keys) on the Pi Zero image; and,
+// on a CardputerZero, the p4wnp1-panel app (320x170 colour, a keyboard), which
+// runs as the logged-in user and so serves its socket from that user's runtime
+// directory. Same line protocol, different commands: SCREEN answers a PNG the
+// panel encoded itself, KEY takes a key name. Before this, the CardputerZero's
+// Panel page only ever said "no panel", while the screen it should have shown
+// was right there.
+
+// lcdPanelGlob is where a CardputerZero panel listens. A variable for tests.
+var lcdPanelGlob = "/run/user/*/p4wnp1_panel/mirror.sock"
+
+// lcdPanelMinUID: only a socket owned by a login user (the panel never runs as
+// root, and a system account has no business answering here). Tests lower it.
+var lcdPanelMinUID uint32 = 1000
+
+type panelTarget struct {
+	kind string // "oled", "lcd" or "none"
+	path string
+}
+
+func findPanel() panelTarget {
+	if fi, err := os.Stat(panelSocket); err == nil && fi.Mode()&os.ModeSocket != 0 {
+		return panelTarget{"oled", panelSocket}
+	}
+	matches, _ := filepath.Glob(lcdPanelGlob)
+	for _, m := range matches {
+		fi, err := os.Lstat(m)
+		if err != nil || fi.Mode()&os.ModeSocket == 0 {
+			continue
+		}
+		st, ok := fi.Sys().(*syscall.Stat_t)
+		if !ok || st.Uid < lcdPanelMinUID {
+			continue
+		}
+		// /run/user/<uid>/...: the socket must belong to the user whose
+		// runtime directory it is in, so one user cannot stand in for
+		// another's panel. (Tests use a path with no uid in it.)
+		if uid, err := strconv.ParseUint(filepath.Base(filepath.Dir(filepath.Dir(m))), 10, 32); err == nil && uint32(uid) != st.Uid {
+			continue
+		}
+		return panelTarget{"lcd", m}
+	}
+	return panelTarget{"none", ""}
+}
+
+// lcdKeyName reports whether name is a key the CardputerZero panel takes:
+// a named key, or one printable ASCII character. The panel checks again; this
+// is so a bad name is a 400 that says so, not whatever the socket answers.
+func lcdKeyName(name string) bool {
+	switch name {
+	case "up", "down", "left", "right", "enter", "esc", "tab", "del", "backspace", "space", "help":
+		return true
+	}
+	return len(name) == 1 && name[0] > 0x20 && name[0] < 0x7f
+}
+
+// panelAsk sends one command to the OLED daemon and returns the payload.
+func panelAsk(ctx context.Context, cmd string) (payload []byte, err error) {
+	return panelAskAt(ctx, panelSocket, cmd)
+}
+
+// panelStatusMax caps the status line. Every real answer is a short "OK n",
+// "NO why" or "ERR why"; without a cap, a socket that streams bytes and never
+// sends a newline makes this root process buffer all of it until it runs out
+// of memory. On a CardputerZero the socket lives in a login user's runtime
+// directory, so that user (not root) decides what it sends.
+const panelStatusMax = 512
+
+// panelPayloadMax caps an "OK n" payload. A 320x170 PNG is far smaller.
+const panelPayloadMax = 1 << 20
+
+// panelAskAt sends one command to the panel at path and returns the payload.
+//
+// The error says which kind of failure it was, because the console acts on
+// the status code: errNoPanel (503) means there is no panel to talk to and
+// the page backs off; errPanelTimeout (504) and errPanelBad (502) mean a
+// panel is there but did not answer properly, which is worth retrying soon.
+//
+// ctx is the browser's request. The panel serves one connection at a time,
+// so a fetch the browser has given up on must let go of it now rather than
+// sit there until panelDialTimeout runs out.
+func panelAskAt(ctx context.Context, path, cmd string) (payload []byte, err error) {
+	ctx, cancel := context.WithTimeout(ctx, panelDialTimeout)
+	defer cancel()
+	var d net.Dialer
+	c, err := d.DialContext(ctx, "unix", path)
 	if err != nil {
-		return nil, fmt.Errorf("no panel daemon")
+		return nil, errNoPanel
 	}
 	defer c.Close()
-	_ = c.SetDeadline(time.Now().Add(panelDialTimeout))
+	deadline, _ := ctx.Deadline()
+	_ = c.SetDeadline(deadline)
+	// Cancelling the request moves the deadline to the past, which wakes any
+	// blocked read or write at once.
+	stop := context.AfterFunc(ctx, func() { _ = c.SetDeadline(time.Unix(1, 0)) })
+	defer stop()
 
 	if _, err := fmt.Fprintf(c, "%s\n", cmd); err != nil {
-		return nil, fmt.Errorf("no panel daemon")
+		return nil, panelIOErr(err, "the panel did not take the command")
 	}
-	r := bufio.NewReader(c)
-	status, err := r.ReadString('\n')
+	r := bufio.NewReaderSize(c, panelStatusMax)
+	line, err := r.ReadSlice('\n')
+	if err == bufio.ErrBufferFull {
+		return nil, errPanelBad{"the panel answered with an over-long status line"}
+	}
 	if err != nil {
-		return nil, fmt.Errorf("no answer from the panel")
+		return nil, panelIOErr(err, "no answer from the panel")
 	}
-	status = strings.TrimSpace(status)
+	status := strings.TrimSpace(string(line))
 	switch {
 	case status == "OK":
 		return nil, nil
 	case strings.HasPrefix(status, "OK "):
 		n, convErr := strconv.Atoi(strings.TrimPrefix(status, "OK "))
-		if convErr != nil || n < 0 || n > 1<<20 {
-			return nil, fmt.Errorf("the panel answered with a bad length")
+		if convErr != nil || n < 0 || n > panelPayloadMax {
+			return nil, errPanelBad{"the panel answered with a bad length"}
 		}
 		buf := make([]byte, n)
 		if _, err := io.ReadFull(r, buf); err != nil {
-			return nil, fmt.Errorf("the panel answer was short")
+			return nil, panelIOErr(err, "the panel answer was short")
 		}
 		return buf, nil
 	case strings.HasPrefix(status, "NO "):
 		return nil, errPanelWithheld{strings.TrimPrefix(status, "NO ")}
 	default:
-		return nil, fmt.Errorf("%s", strings.TrimPrefix(status, "ERR "))
+		return nil, errPanelBad{strings.TrimPrefix(status, "ERR ")}
 	}
 }
+
+// panelIOErr sorts a failed read or write on a connected socket: running out
+// of time is a 504, anything else (the panel hung up) is a 502.
+func panelIOErr(err error, what string) error {
+	var ne net.Error
+	if errors.As(err, &ne) && ne.Timeout() {
+		return errPanelTimeout
+	}
+	return errPanelBad{what}
+}
+
+// errNoPanel: nothing is listening. The ordinary case on a board with no HAT,
+// or a CardputerZero with the panel app closed.
+var errNoPanel = errors.New("no panel daemon")
+
+// errPanelTimeout: a panel is listening but did not answer in time.
+var errPanelTimeout = errors.New("the panel did not answer in time")
+
+// errPanelBad: a panel answered, but with an error or something that does
+// not follow the protocol.
+type errPanelBad struct{ why string }
+
+func (e errPanelBad) Error() string { return e.why }
 
 // errPanelWithheld is the daemon refusing to mirror what is on screen. A
 // distinct type because it is a 409, not a 500: nothing is broken.
@@ -159,14 +281,32 @@ func (a *apiHandler) handlePanelImage(w http.ResponseWriter, r *http.Request) {
 	if _, ok := a.authenticate(w, r); !ok {
 		return
 	}
-	buf, err := panelAsk("FRAME")
-	if err != nil {
-		a.panelErr(w, err)
-		return
-	}
-	pngBytes, err := panelPNG(buf)
-	if err != nil {
-		apiError(w, http.StatusBadGateway, err.Error())
+	var pngBytes []byte
+	switch t := findPanel(); t.kind {
+	case "lcd":
+		buf, err := panelAskAt(r.Context(), t.path, "SCREEN")
+		if err != nil {
+			a.panelErr(w, err)
+			return
+		}
+		// The panel encoded it; check it is one before calling it image/png.
+		if !bytes.HasPrefix(buf, []byte("\x89PNG\r\n\x1a\n")) {
+			apiError(w, http.StatusBadGateway, "the panel sent something that is not a PNG")
+			return
+		}
+		pngBytes = buf
+	case "oled":
+		buf, err := panelAsk(r.Context(), "FRAME")
+		if err != nil {
+			a.panelErr(w, err)
+			return
+		}
+		if pngBytes, err = panelPNG(buf); err != nil {
+			apiError(w, http.StatusBadGateway, err.Error())
+			return
+		}
+	default:
+		a.panelErr(w, errNoPanel)
 		return
 	}
 	w.Header().Set("Content-Type", "image/png")
@@ -183,7 +323,11 @@ func (a *apiHandler) handlePanelText(w http.ResponseWriter, r *http.Request) {
 	if _, ok := a.authenticate(w, r); !ok {
 		return
 	}
-	buf, err := panelAsk("TEXT")
+	if findPanel().kind == "lcd" {
+		apiError(w, http.StatusNotFound, "this panel has no text view")
+		return
+	}
+	buf, err := panelAsk(r.Context(), "TEXT")
 	if err != nil {
 		a.panelErr(w, err)
 		return
@@ -204,9 +348,26 @@ func (a *apiHandler) handlePanelPress(w http.ResponseWriter, r *http.Request) {
 	}
 	var req struct {
 		Button string `json:"button"`
+		Key    string `json:"key"`
 	}
 	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<12)).Decode(&req); err != nil {
 		apiError(w, http.StatusBadRequest, "malformed request body")
+		return
+	}
+	if t := findPanel(); t.kind == "lcd" {
+		name := req.Key
+		if name == "" {
+			name = req.Button
+		}
+		if !lcdKeyName(name) {
+			apiError(w, http.StatusBadRequest, "no such key: "+name)
+			return
+		}
+		if _, err := panelAskAt(r.Context(), t.path, "KEY "+name); err != nil {
+			a.panelErr(w, err)
+			return
+		}
+		apiJSON(w, http.StatusOK, map[string]string{"pressed": name})
 		return
 	}
 	// Validated HERE as well as in the daemon, so a nonsense value never
@@ -215,11 +376,68 @@ func (a *apiHandler) handlePanelPress(w http.ResponseWriter, r *http.Request) {
 		apiError(w, http.StatusBadRequest, "no such button: "+req.Button)
 		return
 	}
-	if _, err := panelAsk("PRESS " + req.Button); err != nil {
+	if _, err := panelAsk(r.Context(), "PRESS "+req.Button); err != nil {
 		a.panelErr(w, err)
 		return
 	}
 	apiJSON(w, http.StatusOK, map[string]string{"pressed": req.Button})
+}
+
+// handlePanelInfo says which panel is behind the page, so the console draws
+// the right screen and the right controls. {"kind":"none"} is a 200: having no
+// panel is a fact about the device, not an error.
+// cardputerPanelBinary is the CardputerZero panel app (package p4wnp1-panel).
+// Its presence is how the engine knows it runs on a CardputerZero even while
+// the app is closed, so the console can talk about this device by name rather
+// than "a Raspberry Pi". A variable so tests can point it elsewhere.
+var cardputerPanelBinary = "/usr/bin/p4wnp1_panel"
+
+// deviceKind names the hardware for the console: "cardputerzero", or "" when
+// this is an ordinary Pi image.
+func deviceKind(panel panelTarget) string {
+	if panel.kind == "lcd" {
+		return "cardputerzero"
+	}
+	if fi, err := os.Stat(cardputerPanelBinary); err == nil && fi.Mode().IsRegular() {
+		return "cardputerzero"
+	}
+	return ""
+}
+
+func (a *apiHandler) handlePanelInfo(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		apiError(w, http.StatusMethodNotAllowed, "GET only")
+		return
+	}
+	if _, ok := a.authenticate(w, r); !ok {
+		return
+	}
+	info := struct {
+		Kind   string `json:"kind"`
+		Width  int    `json:"width,omitempty"`
+		Height int    `json:"height,omitempty"`
+		Device string `json:"device,omitempty"`
+	}{Kind: "none"}
+	t := findPanel()
+	info.Device = deviceKind(t)
+	switch t.kind {
+	case "oled":
+		info.Kind, info.Width, info.Height = "oled", oled.Width, oled.Height
+	case "lcd":
+		info.Kind, info.Width, info.Height = "lcd", 320, 170
+		if buf, err := panelAskAt(r.Context(), t.path, "INFO"); err == nil {
+			var got struct {
+				Width  int `json:"width"`
+				Height int `json:"height"`
+			}
+			if json.Unmarshal(buf, &got) == nil && got.Width > 0 && got.Width <= 4096 &&
+				got.Height > 0 && got.Height <= 4096 {
+				info.Width, info.Height = got.Width, got.Height
+			}
+		}
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	apiJSON(w, http.StatusOK, info)
 }
 
 func (a *apiHandler) panelErr(w http.ResponseWriter, err error) {
@@ -228,8 +446,17 @@ func (a *apiHandler) panelErr(w http.ResponseWriter, err error) {
 		apiError(w, http.StatusConflict, wh.why)
 		return
 	}
-	// No daemon is the ordinary case on a board with no HAT, and on every
-	// plain image. 503 so the console can say "no panel" rather than
-	// "something is broken".
-	apiError(w, http.StatusServiceUnavailable, err.Error())
+	switch {
+	case errors.Is(err, errNoPanel):
+		// No daemon is the ordinary case on a board with no HAT, and on every
+		// plain image. 503 so the console can say "no panel" rather than
+		// "something is broken" -- and only then, because the console takes
+		// 503 to mean the app is not running and slows its polling right down.
+		apiError(w, http.StatusServiceUnavailable, err.Error())
+	case errors.Is(err, errPanelTimeout):
+		apiError(w, http.StatusGatewayTimeout, err.Error())
+	default:
+		// The panel is there and answered badly: a fault, not an absence.
+		apiError(w, http.StatusBadGateway, err.Error())
+	}
 }

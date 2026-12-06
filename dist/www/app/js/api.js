@@ -177,27 +177,54 @@ const Api = (() => {
    *
    * 409 is not an error. It is the device declining to mirror the screen
    * that shows your first-boot passwords, and the view says so. */
+  /* Every panel call has a deadline, like rpc(). The live screen re-arms its
+     poll only once a frame settles and sends keys one after another, so a
+     single request that never settles (the device reconfigured the link under
+     it) froze the screen, and every later key, for good. The engine's own
+     socket deadline is 2 s; 3 s here leaves room for the network. */
+  const PANEL_TIMEOUT = 3000;
+  async function panelFetch(path, init, what) {
+    let signal;
+    try { signal = AbortSignal.timeout(PANEL_TIMEOUT); } catch (_) { signal = undefined; }
+    let res;
+    try {
+      res = await fetch(path, Object.assign({ headers: authHeaders(), cache: 'no-store', signal }, init));
+    } catch (e) {
+      if (e && (e.name === 'TimeoutError' || e.name === 'AbortError')) {
+        throw new ApiError(0, 'the device did not answer within ' +
+          (PANEL_TIMEOUT / 1000) + ' seconds', what);
+      }
+      throw new ApiError(0, 'could not reach the device: ' + (e && e.message), what);
+    }
+    if (!res.ok) throw new ApiError(res.status, await readError(res), what);
+    return res;
+  }
+
   async function panelImage() {
-    const res = await fetch('/api/v1/panel.png', { headers: authHeaders(), cache: 'no-store' });
-    if (!res.ok) throw new ApiError(res.status, await readError(res), 'panel.png');
-    return res.blob();
+    return (await panelFetch('/api/v1/panel.png', {}, 'panel.png')).blob();
   }
 
   async function panelText() {
-    const res = await fetch('/api/v1/panel.txt', { headers: authHeaders(), cache: 'no-store' });
-    if (!res.ok) throw new ApiError(res.status, await readError(res), 'panel.txt');
-    return res.text();
+    return (await panelFetch('/api/v1/panel.txt', {}, 'panel.txt')).text();
   }
 
-  async function panelPress(button) {
-    const res = await fetch('/api/v1/panel/press', {
+  function postPanel(body) {
+    return panelFetch('/api/v1/panel/press', {
       method: 'POST',
       headers: Object.assign({ 'Content-Type': 'application/json' }, authHeaders()),
-      body: JSON.stringify({ button }),
-    });
-    if (!res.ok) throw new ApiError(res.status, await readError(res), 'panel/press');
-    return res.json();
+      body: JSON.stringify(body),
+    }, 'panel/press').then(res => res.json());
   }
+
+  async function panelPress(button) { return postPanel({ button }); }
+
+  /* Which screen is behind the Panel page: {kind:'oled'|'lcd'|'none'}. The
+     CardputerZero's own 320x170 screen is 'lcd', and takes keys by name. */
+  async function panelInfo() {
+    return (await panelFetch('/api/v1/panel/info', {}, 'panel/info')).json();
+  }
+
+  async function panelKey(key) { return postPanel({ key }); }
 
   /* --- event stream ----------------------------------------------------- */
 
@@ -311,7 +338,7 @@ const Api = (() => {
     ApiError,
     login, logout, whoami, changePassword, listSessions, revokeSession,
     rpc, methods, streamEvents,
-    panelImage, panelText, panelPress,
+    panelImage, panelText, panelPress, panelInfo, panelKey,
     hasToken, setToken, currentUser,
   };
 })();

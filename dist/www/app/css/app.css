@@ -935,7 +935,139 @@ details.builder > summary:hover { color: var(--text); }
   justify-content: center;
   flex-wrap: wrap;
 }
+/* The CardputerZero screen: 320x170 colour, shown at up to 2x. It is a UI of
+   text and flat fills, so pixelated scaling keeps the type crisp at 2x the
+   same way it does for the OLED. The bezel takes focus: while it has it, the
+   page's keyboard drives the device, and the ring says so. */
+.panel-bezel-lcd {
+  background: #000;
+  padding: 10px;
+  cursor: text;
+}
+.panel-bezel-lcd:focus {
+  outline: none;
+  box-shadow: var(--ring);
+}
+.panel-img-lcd {
+  max-width: 640px;
+  border-radius: 4px;
+}
 @media (max-width: 560px) {
   .panel-pad { grid-template-columns: repeat(3, 48px); }
   .panel-key { min-width: 48px; }
+}
+
+/* --- CardputerZero keys ----------------------------------------------------
+ *
+ * Keycaps rather than buttons: a raised face with a darker lip that sinks on
+ * press, so a tap on a phone reads as a key going down. Every key is at least
+ * 52px tall (comfortably over a 44px touch target) and says what it does under
+ * its label, because "Tab" alone does not tell a newcomer it changes page. */
+.keycap {
+  display: inline-flex; flex-direction: column; align-items: center; justify-content: center;
+  gap: 1px;
+  min-width: 56px; height: 54px; padding: 0 12px;
+  border: 1px solid var(--border-strong); border-radius: 12px;
+  background: var(--surface);
+  box-shadow: inset 0 -3px 0 var(--border);
+  color: var(--text);
+  font: inherit; font-weight: 650; font-size: 15px; line-height: 1.1;
+  cursor: pointer; user-select: none; -webkit-user-select: none;
+  touch-action: manipulation; -webkit-tap-highlight-color: transparent;
+  transition: transform 60ms ease-out, box-shadow 60ms ease-out, background-color 60ms ease-out;
+}
+.keycap:hover { background: var(--surface-sunk); }
+.keycap:active, .keycap.is-pressed {
+  transform: translateY(2px);
+  box-shadow: inset 0 -1px 0 var(--border);
+  background: color-mix(in srgb, var(--brass) 16%, var(--surface));
+}
+.keycap-label { display: block; }
+.keycap-cap {
+  display: block; font-size: 10.5px; font-weight: 500; letter-spacing: 0.02em;
+  color: var(--text-muted); white-space: nowrap;
+}
+.keycap-ok {
+  background: var(--brass); color: var(--on-brass); border-color: var(--brass);
+  box-shadow: inset 0 -3px 0 var(--border-strong);
+}
+.keycap-ok:hover { background: var(--brass); filter: brightness(1.06); }
+.keycap-ok:active, .keycap-ok.is-pressed {
+  background: var(--brass); filter: brightness(0.9);
+  box-shadow: inset 0 -1px 0 var(--border-strong);
+}
+
+/* Arrows round OK, on a sunken pad like the device's own cluster. */
+.remote {
+  display: flex; flex-wrap: wrap; gap: var(--s5);
+  align-items: center; justify-content: center;
+  margin: var(--s2) 0 var(--s4);
+}
+.dpad {
+  display: grid;
+  grid-template-columns: repeat(3, 58px); grid-template-rows: repeat(3, 58px);
+  grid-template-areas: ". up ." "left ok right" ". down .";
+  gap: 6px; padding: 12px;
+  border-radius: 50%;
+  background: var(--surface-sunk); border: 1px solid var(--border);
+}
+.dpad .keycap { width: 58px; height: 58px; min-width: 0; padding: 0; font-size: 17px; }
+.dpad [data-key="up"]    { grid-area: up; }
+.dpad [data-key="left"]  { grid-area: left; }
+.dpad [data-key="enter"] { grid-area: ok; border-radius: 50%; }
+.dpad [data-key="right"] { grid-area: right; }
+.dpad [data-key="down"]  { grid-area: down; }
+.remote-side {
+  display: grid; grid-template-columns: repeat(2, 92px); gap: 8px;
+}
+.remote-side .keycap { width: 100%; height: 58px; }
+.keycap-space { display: flex; width: 100%; height: 50px; }
+.shortcuts {
+  display: grid; grid-template-columns: repeat(auto-fill, minmax(66px, 1fr)); gap: 8px;
+}
+.shortcuts .keycap { width: 100%; padding: 0 4px; }
+@media (max-width: 560px) {
+  .remote { gap: var(--s4); }
+  .remote-side { grid-template-columns: repeat(4, 1fr); width: 100%; }
+  .remote-side .keycap { min-width: 0; padding: 0 2px; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .keycap { transition: none; }
+  .keycap:active, .keycap.is-pressed { transform: none; }
+}
+
+/* Shared by both mounts: the hint under the screen, and the status note that
+   only takes room when it has something to say. */
+.panel-hint, .panel-note { margin: var(--s3) 0 0; }
+.panel-note[hidden] { display: none; }
+
+/* --- Overview: "Your CardputerZero" ----------------------------------------
+ *
+ * The device first, on the page the console opens on. Screen and keys side by
+ * side while there is room for both; the keys drop under the screen when there
+ * is not (a phone, a narrow window), with no breakpoint to keep in step with
+ * the rail: flex-wrap decides from the width the card actually has. */
+.device-card { border-color: var(--border-strong); }
+.device-home {
+  display: flex; flex-wrap: wrap; gap: var(--s5);
+  align-items: center;
+}
+.device-screen { flex: 1 1 340px; min-width: 0; max-width: 640px; }
+.device-keys {
+  flex: 0 1 auto;
+  display: flex; flex-direction: column; align-items: center; gap: var(--s3);
+  margin: 0 auto;
+}
+.remote-compact { margin: 0; gap: var(--s4); }
+.remote-compact .dpad {
+  grid-template-columns: repeat(3, 50px); grid-template-rows: repeat(3, 50px);
+  gap: 5px; padding: 10px;
+}
+.remote-compact .dpad .keycap { width: 50px; height: 50px; font-size: 16px; }
+.remote-compact .remote-side { grid-template-columns: repeat(2, 84px); }
+.remote-compact .remote-side .keycap { height: 52px; }
+.device-more { width: 100%; }
+@media (max-width: 560px) {
+  .device-keys { width: 100%; }
+  .remote-compact .remote-side { grid-template-columns: repeat(4, 1fr); width: 100%; }
 }

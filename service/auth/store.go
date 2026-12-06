@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"os"
 	"path/filepath"
@@ -62,12 +63,27 @@ func NewStore(path string) (*Store, error) {
 }
 
 // load reads the JSON file into the in-memory map. Missing file is OK.
+//
+// One open, and the modtime and size come from THAT handle. Reading by name
+// and then stat()ing by name again was a race with p4wnp1-hashpw, which
+// replaces the file by rename: read the old file, stat the new one, and the
+// new file's stamp is recorded as loaded while its contents never were -- so
+// reloadIfChanged saw nothing to do and the password reset was missed.
 func (s *Store) load() error {
-	data, err := os.ReadFile(s.path)
+	f, err := os.Open(s.path)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return nil
 		}
+		return fmt.Errorf("read auth file %s: %w", s.path, err)
+	}
+	defer f.Close()
+	fi, err := f.Stat()
+	if err != nil {
+		return fmt.Errorf("read auth file %s: %w", s.path, err)
+	}
+	data, err := io.ReadAll(f)
+	if err != nil {
 		return fmt.Errorf("read auth file %s: %w", s.path, err)
 	}
 	if len(data) == 0 {
@@ -83,9 +99,7 @@ func (s *Store) load() error {
 	for _, u := range file.Users {
 		s.users[u.Username] = u.PasswordHash
 	}
-	if fi, err := os.Stat(s.path); err == nil {
-		s.loadedMod, s.loadedSize = fi.ModTime(), fi.Size()
-	}
+	s.loadedMod, s.loadedSize = fi.ModTime(), fi.Size()
 	return nil
 }
 

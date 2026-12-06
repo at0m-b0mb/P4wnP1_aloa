@@ -43,7 +43,8 @@ func TestGeneratePSKIsValidAndUnique(t *testing.T) {
 			}
 		}
 		// Characters that get mangled when retyped or passed through a shell.
-		for _, bad := range []rune{'/', '+', '='} {
+		// And characters that look alike on the panel: 0/O/o, 1/l/I/i.
+		for _, bad := range []rune{'/', '+', '=', '0', 'O', 'o', '1', 'l', 'I', 'i'} {
 			for _, r := range p {
 				if r == bad {
 					t.Fatalf("PSK contains %q, which is excluded on purpose: %q", bad, p)

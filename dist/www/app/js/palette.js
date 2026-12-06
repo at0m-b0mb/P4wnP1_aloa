@@ -348,8 +348,11 @@
            where a mis-fire happens, so it asks. */
         const ok = (typeof confirmAction === 'function') ? await confirmAction({
           title: 'Sign out of the console',
-          body: 'You will need the console password to get back in. It is in '
-              + '/root/INITIAL_CREDENTIALS.txt on the device unless it has been changed.',
+          body: 'You will need the console password to get back in. A device with a screen '
+              + 'showed it once and erased every copy; otherwise it is in '
+              + '/root/INITIAL_CREDENTIALS.txt unless it has been changed. Lost it? Over SSH: '
+              + 'sudo p4wnp1-hashpw --username admin --output /etc/p4wnp1/auth.json, then type the '
+              + 'new password and press Ctrl-D.',
           consequence: 'Only this browser session ends. The device carries on exactly as it is: '
               + 'the USB gadget stays attached, running scripts keep running, and armed reflexes '
               + 'keep firing. Nothing on the device is changed or stopped.',
@@ -786,6 +789,8 @@
     const tag = String(el.tagName || '').toUpperCase();
     if (tag === 'TEXTAREA' || tag === 'SELECT') return true;
     if (String(el.getAttribute && el.getAttribute('role') || '') === 'textbox') return true;
+    /* The live device screen takes every key it is given, '/' included. */
+    if (String(el.getAttribute && el.getAttribute('role') || '') === 'application') return true;
     if (tag === 'INPUT') {
       const type = String(el.type || 'text').toLowerCase();
       /* Everything except the inputs that are really buttons or sliders. */

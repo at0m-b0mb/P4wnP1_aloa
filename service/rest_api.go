@@ -156,6 +156,7 @@ func NewAPIHandler(srv *server, authMgr *auth.Manager) (http.Handler, error) {
 	mux.HandleFunc("/panel.png", a.handlePanelImage)
 	mux.HandleFunc("/panel.txt", a.handlePanelText)
 	mux.HandleFunc("/panel/press", a.handlePanelPress)
+	mux.HandleFunc("/panel/info", a.handlePanelInfo)
 	return http.StripPrefix(strings.TrimSuffix(APIPrefix, "/"), mux), nil
 }
 

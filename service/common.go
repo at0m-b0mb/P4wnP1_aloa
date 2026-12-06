@@ -2,6 +2,7 @@ package service
 
 import (
 	"errors"
+	"fmt"
 	"io/ioutil"
 	"os"
 	"os/exec"
@@ -125,6 +126,38 @@ func safePathInAllowlist(absPath string, allowedBases ...string) (string, error)
 		}
 	}
 	return "", errors.New("path '" + absPath + "' is outside the allowed directories")
+}
+
+// writeFileDurable replaces path with data so that after a power cut it holds
+// either the old contents or the new, never an empty or partial file: write a
+// temp file, fsync it, rename it over path, then fsync the folder so the
+// rename itself is on disk. This device is normally switched off by being
+// pulled out of a USB port, so that is the case to design for.
+func writeFileDurable(path string, data []byte, perm os.FileMode) error {
+	tmp := path + ".tmp"
+	f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, perm)
+	if err != nil {
+		return fmt.Errorf("could not write %s: %w", tmp, err)
+	}
+	if _, err := f.Write(data); err != nil {
+		f.Close()
+		return fmt.Errorf("could not write %s: %w", tmp, err)
+	}
+	if err := f.Sync(); err != nil {
+		f.Close()
+		return fmt.Errorf("could not sync %s: %w", tmp, err)
+	}
+	if err := f.Close(); err != nil {
+		return fmt.Errorf("could not write %s: %w", tmp, err)
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		return fmt.Errorf("could not install %s: %w", path, err)
+	}
+	if d, err := os.Open(filepath.Dir(path)); err == nil {
+		_ = d.Sync()
+		d.Close()
+	}
+	return nil
 }
 
 func binaryAvailable(binname string) bool {

@@ -97,8 +97,11 @@ func NewBtService(rootService *Service, retryTimeout time.Duration) (res *BtServ
 		timeStart := time.Now()
 		for timeSinceStart := time.Since(timeStart); !res.serviceAvailable && (timeSinceStart < retryTimeout); timeSinceStart = time.Since(timeStart) {
 			if c, err := bluetooth.FindFirstAvailableController(); err == nil {
-				res.setServiceAvailable(true)
+				// Controller first, THEN available. The other order let an
+				// RPC that checked IsServiceAvailable in between use a nil
+				// Controller.
 				res.Controller = c
+				res.setServiceAvailable(true)
 				log.Printf("... bluetooth controller found '%s' after %v\n", res.Controller.DBusPath, timeSinceStart)
 			} else {
 				log.Printf("Re-check bluetooth adapter existence %v\n", timeSinceStart)
@@ -115,11 +118,12 @@ func NewBtService(rootService *Service, retryTimeout time.Duration) (res *BtServ
 
 			// Deploy default settings
 
-			_, err := res.DeployBluetoothControllerInformation(res.defaultSettings.Ci)
+			defaults := res.getDefaultSettings()
+			_, err := res.DeployBluetoothControllerInformation(defaults.Ci)
 			if err != nil {
 				log.Println("Not able to deploy default bluetooth settings: ", err.Error())
 			} else {
-				_, err = res.DeployBluetoothAgentSettings(res.defaultSettings.As)
+				_, err = res.DeployBluetoothAgentSettings(defaults.As)
 				if err != nil {
 					log.Println("Not able to deploy default bluetooth agent settings: ", err.Error())
 				}
@@ -131,8 +135,47 @@ func NewBtService(rootService *Service, retryTimeout time.Duration) (res *BtServ
 	return
 }
 
-func (bt *BtService) ReplaceDefaultSettings(s *pb.BluetoothSettings) {
+// ReplaceDefaultSettings records settings for the startup goroutine to deploy
+// once the adapter appears. Checked first: these came straight from the API,
+// and a request missing Ci, Ci.CurrentSettings or As was stored here and then
+// dereferenced by that goroutine, which has no recover -- the service died
+// some seconds after the RPC that caused it had returned.
+func (bt *BtService) ReplaceDefaultSettings(s *pb.BluetoothSettings) error {
+	if err := validateBluetoothSettings(s); err != nil {
+		return err
+	}
+	bt.serviceAvailableLock.Lock()
+	defer bt.serviceAvailableLock.Unlock()
 	bt.defaultSettings = s
+	return nil
+}
+
+func (bt *BtService) getDefaultSettings() *pb.BluetoothSettings {
+	bt.serviceAvailableLock.Lock()
+	defer bt.serviceAvailableLock.Unlock()
+	return bt.defaultSettings
+}
+
+// validateBluetoothSettings refuses the nil sub-messages the deploy paths
+// dereference.
+func validateBluetoothSettings(s *pb.BluetoothSettings) error {
+	if s == nil {
+		return errors.New("no Bluetooth settings given")
+	}
+	if s.As == nil {
+		return errors.New("Bluetooth settings have no agent settings")
+	}
+	return validateBluetoothControllerInformation(s.Ci)
+}
+
+func validateBluetoothControllerInformation(ci *pb.BluetoothControllerInformation) error {
+	if ci == nil {
+		return errors.New("Bluetooth settings have no controller information")
+	}
+	if ci.CurrentSettings == nil {
+		return errors.New("Bluetooth controller information has no current settings")
+	}
+	return nil
 }
 
 func (bt *BtService) Stop() {
@@ -223,6 +266,9 @@ func (bt *BtService) DeployBluetoothAgentSettings(src *pb.BluetoothAgentSettings
 		return &pb.BluetoothAgentSettings{}, bluetooth.ErrBtSvcNotAvailable
 	}
 	res = &pb.BluetoothAgentSettings{}
+	if src == nil {
+		return res, errors.New("no Bluetooth agent settings given")
+	}
 
 	// The chokepoint. Every route to a deployed PIN passes here -- the startup
 	// defaults, a stored template restored from an old backup, and the
@@ -242,6 +288,9 @@ func (bt *BtService) DeployBluetoothAgentSettings(src *pb.BluetoothAgentSettings
 func (bt *BtService) DeployBluetoothControllerInformation(newBtCiRpc *pb.BluetoothControllerInformation) (updateBtCiRpc *pb.BluetoothControllerInformation, err error) {
 	if !bt.IsServiceAvailable() {
 		return &pb.BluetoothControllerInformation{}, bluetooth.ErrBtSvcNotAvailable
+	}
+	if err = validateBluetoothControllerInformation(newBtCiRpc); err != nil {
+		return &pb.BluetoothControllerInformation{}, err
 	}
 
 	btCi := bluetooth.BluetoothControllerInformationFromRpc(newBtCiRpc)

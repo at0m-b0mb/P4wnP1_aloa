@@ -25,7 +25,6 @@ package service
 
 import (
 	"crypto/rand"
-	"encoding/base64"
 	"fmt"
 	"log"
 	"os"
@@ -58,23 +57,40 @@ func isCompromisedPSK(psk string) bool {
 	return false
 }
 
-// generatePSK returns a random 20-character PSK.
+// readableAlphabet is what generated secrets are drawn from: letters and
+// digits minus the ones that look alike on a small screen or in a photo of it
+// -- 0/O/o, 1/l/I/i. A key copied from the CardputerZero's panel came back
+// "wrong" because l, I and 1 are near-identical in its font. 55 symbols, so 20
+// of them are still ~115 bits. Keep in step with gen_password in
+// dist/scripts/firstboot-secure-defaults.sh.
+const readableAlphabet = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghjkmnpqrstuvwxyz23456789"
+
+// generatePSK returns a random 20-character PSK from readableAlphabet.
 //
-// WPA2 PSKs are 8..63 printable ASCII. The base64 alphabet is trimmed of
-// characters that get mangled when a key is retyped from a screen or passed
-// through a shell -- and '/' and '+' in particular are a common source of
-// "the password is wrong" support traffic.
+// WPA2 PSKs are 8..63 printable ASCII. Nothing here needs quoting in a shell
+// either ('/' and '+' were a common source of "the password is wrong").
 func generatePSK() (string, error) {
-	buf := make([]byte, 32)
-	if _, err := rand.Read(buf); err != nil {
-		return "", fmt.Errorf("could not read random bytes: %w", err)
+	const n = 20
+	// Rejection sampling: only bytes below the largest multiple of the
+	// alphabet size are used, so every symbol is equally likely.
+	limit := 256 - 256%len(readableAlphabet)
+	out := make([]byte, 0, n)
+	buf := make([]byte, 64)
+	for len(out) < n {
+		if _, err := rand.Read(buf); err != nil {
+			return "", fmt.Errorf("could not read random bytes: %w", err)
+		}
+		for _, b := range buf {
+			if int(b) >= limit {
+				continue
+			}
+			out = append(out, readableAlphabet[int(b)%len(readableAlphabet)])
+			if len(out) == n {
+				break
+			}
+		}
 	}
-	s := base64.StdEncoding.EncodeToString(buf)
-	s = strings.NewReplacer("/", "", "+", "", "=", "").Replace(s)
-	if len(s) < 20 {
-		return "", fmt.Errorf("generated PSK too short (%d chars)", len(s))
-	}
-	return s[:20], nil
+	return string(out), nil
 }
 
 // devicePSK returns this device's generated PSK, creating and persisting one
@@ -97,12 +113,14 @@ func devicePSK() (string, error) {
 	// Write via a temp file and rename so a power loss mid-write cannot leave a
 	// truncated key behind -- this device is normally switched off by being
 	// pulled out of a USB port.
-	tmp := generatedPSKPath + ".tmp"
-	if err := os.WriteFile(tmp, []byte(psk+"\n"), 0600); err != nil {
-		return "", fmt.Errorf("could not write %s: %w", tmp, err)
-	}
-	if err := os.Rename(tmp, generatedPSKPath); err != nil {
-		return "", fmt.Errorf("could not install %s: %w", generatedPSKPath, err)
+	//
+	// And synced, file and folder both (writeFileDurable). A rename alone is
+	// not durable: after a power cut the new name can survive with the data
+	// still unwritten, so the first boot's freshly generated key came back
+	// empty, a different one was generated, and it no longer matched the
+	// first-run card the operator had already been shown.
+	if err := writeFileDurable(generatedPSKPath, []byte(psk+"\n"), 0600); err != nil {
+		return "", err
 	}
 	log.Printf("WiFi: generated a per-device access point PSK and stored it at %s", generatedPSKPath)
 	return psk, nil

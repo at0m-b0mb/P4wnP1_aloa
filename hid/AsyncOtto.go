@@ -10,10 +10,16 @@ import (
 	"log"
 	"context"
 	"encoding/json"
+	"runtime/debug"
+	"sync/atomic"
 )
 
-var vmNum = 0
-var jobNum = 0
+// Counters for VM and job IDs. Atomic because jobs are started from RPC
+// handlers and trigger actions on different goroutines at once, and a plain
+// ++ could hand two jobs the same ID -- after which GetBackgroundJobByID
+// returns whichever it meets first.
+var vmNum int64 = 0
+var jobNum int64 = 0
 
 
 type AsyncOttoJob struct {
@@ -26,6 +32,7 @@ type AsyncOttoJob struct {
 	isFinished bool //finishedNotify could only be used to signal finish (blocking wait for chanel close), not for non blocking polling, thus we add a state var
 	ResultErr      error
 	ResultValue    otto.Value
+	finishOnce     sync.Once
 }
 
 func (job *AsyncOttoJob) Result() interface{} {
@@ -33,13 +40,18 @@ func (job *AsyncOttoJob) Result() interface{} {
 	return goRes
 }
 
+// SetFinished is idempotent: a script that crashes after its result was
+// stored reaches it a second time from the recover path, and closing
+// finishedNotify twice would itself panic.
 func (job *AsyncOttoJob) SetFinished() {
-	job.executingVM = nil //avoid accessing the vm from this job again
-	job.isFinished = true
-	// we call the cancelFunc, this would only issue an interrupt to the vm, in case the VM would still be set executingVM, but assures ctx.Done listener could react
-	// to the finished Job
-	job.Cancel()
-	close(job.finishedNotify)
+	job.finishOnce.Do(func() {
+		job.executingVM = nil //avoid accessing the vm from this job again
+		job.isFinished = true
+		// we call the cancelFunc, this would only issue an interrupt to the vm, in case the VM would still be set executingVM, but assures ctx.Done listener could react
+		// to the finished Job
+		job.Cancel()
+		close(job.finishedNotify)
+	})
 }
 
 func (job *AsyncOttoJob) WaitFinished() {
@@ -99,10 +111,9 @@ func NewAsyncOttoVM(vm *otto.Otto) *AsyncOttoVM {
 	res := &AsyncOttoVM{
 		isWorking:   false,
 		vm:          vm,
-		Id:          vmNum,
+		Id:          int(atomic.AddInt64(&vmNum, 1) - 1),
 	}
 	res.SetDefaultHandler()
-	vmNum++
 	return res
 }
 
@@ -110,7 +121,11 @@ func NewAsyncOttoVMClone(vm *otto.Otto) *AsyncOttoVM {
 	return NewAsyncOttoVM(vm.Copy())
 }
 
-func (avm AsyncOttoVM) IsWorking() bool {
+// A POINTER receiver. This was a value receiver, so every call copied the
+// whole struct -- the embedded mutex included -- and locked the copy: the lock
+// protected nothing, and copying a mutex while another goroutine held it
+// could hand back one that is locked forever.
+func (avm *AsyncOttoVM) IsWorking() bool {
 	avm.Lock()
 	res := avm.isWorking
 	avm.Unlock()
@@ -125,22 +140,39 @@ func (avm *AsyncOttoVM) SetWorking(working bool) {
 	return
 }
 
+// tryClaim marks the VM working if it was idle, in one step under its lock,
+// and reports whether this caller got it. Checking IsWorking and then calling
+// SetWorking was two steps, and two triggers firing together could both see
+// the VM idle and run two scripts on one otto VM, which is not safe for
+// concurrent use.
+func (avm *AsyncOttoVM) tryClaim() bool {
+	avm.Lock()
+	defer avm.Unlock()
+	if avm.isWorking {
+		return false
+	}
+	avm.isWorking = true
+	return true
+}
+
 func (avm *AsyncOttoVM) RunAsync(ctx context.Context, src interface{}, anonymousSelfInvoked bool) (job *AsyncOttoJob, err error) {
-	if avm.IsWorking() {
+	if !avm.tryClaim() {
 		// The %d had no argument, so this error reached the operator as
 		// "VM %!d(MISSING) couldn't start new job" -- losing the one fact in
 		// it that identifies which VM is busy. Same cause as the recursion in
 		// keyboard.go: vet has never run against this package.
 		return job, fmt.Errorf("VM %d couldn't start new job, because it is still running one", avm.Id)
 	}
+	return avm.runClaimed(ctx, src, anonymousSelfInvoked), nil
+}
 
-	avm.SetWorking(true)
-
+// runClaimed starts a job on a VM the caller has already claimed (tryClaim).
+func (avm *AsyncOttoVM) runClaimed(ctx context.Context, src interface{}, anonymousSelfInvoked bool) (job *AsyncOttoJob) {
 	//create job
-	jobNum++ //jobs start from 1 not 0
+	jobID := int(atomic.AddInt64(&jobNum, 1)) //jobs start from 1 not 0
 	ctx,cancel := context.WithCancel(ctx)
 	job = &AsyncOttoJob{
-		Id:             jobNum,
+		Id:             jobID,
 		ctx:            ctx,
 		Cancel:         cancel,
 		executingVM:    avm,
@@ -184,7 +216,19 @@ func (avm *AsyncOttoVM) RunAsync(ctx context.Context, src interface{}, anonymous
 					job.SetFinished()
 					return
 				}
-				panic(caught) //re-raise panic, as it isn't `haltirq`
+				// Any other panic ends THIS JOB, not the service. It used to be
+				// re-raised, and this goroutine has no recover above it, so one
+				// misbehaving native call took down the root process that owns
+				// USB, WiFi and the console.
+				log.Printf("VM %d: job %d crashed: %v\n%s", avm.Id, job.Id, caught, debug.Stack())
+				job.ResultErr = fmt.Errorf("execution of job %d on VM %d crashed: %v", job.Id, avm.Id, caught)
+				avm.emitEvent(Event{
+					Job:     job,
+					Vm:      avm,
+					Type:    EventType_JOB_FAILED,
+					Message: "Script execution crashed",
+				})
+				job.SetFinished()
 			}
 			return
 		}()
@@ -198,9 +242,12 @@ func (avm *AsyncOttoVM) RunAsync(ctx context.Context, src interface{}, anonymous
 		if src, isString := job.Source.(string); isString {
 			if anonymousSelfInvoked {
 				src = fmt.Sprintf("(function() {\n%s\n})();",src)
-				job.ResultValue, job.ResultErr = avm.vm.Run(src) //store result
-				job.SetFinished()                                       // signal job finished
 			}
+			// Run it either way. A string with anonymousSelfInvoked false was
+			// never run and never finished, so anything waiting on the job
+			// waited forever.
+			job.ResultValue, job.ResultErr = avm.vm.Run(src) //store result
+			job.SetFinished()                                // signal job finished
 		} else {
 			job.ResultValue, job.ResultErr = avm.vm.Run(job.Source) //store result
 			job.SetFinished()                                       // signal job finished
@@ -242,7 +289,7 @@ func (avm *AsyncOttoVM) RunAsync(ctx context.Context, src interface{}, anonymous
 
 	}(avm)
 
-	return job,nil
+	return job
 }
 
 

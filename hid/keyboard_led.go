@@ -154,6 +154,11 @@ func (w *KeyboardLEDStateWatcher) RetrieveNewListener() (l *KeyboardLEDStateList
 func (w *KeyboardLEDStateWatcher) Stop() (err error) {
 	//ToDo: A crash occurs from time to time, if the underlying file is already gone (gadget destroyed), this has to be called before the file is removed
 	err = w.ledStateFile.Close() //produces an error in readLoop which gets translated to an interrupt
+	// Cancel as well. Closing the file only reaches a readLoop that is
+	// blocked in Read; one blocked handing a state to a dispatcher that is
+	// itself waiting for a listener never saw it, and both goroutines leaked
+	// on every gadget redeploy.
+	w.cancelFunc()
 	return nil
 }
 
@@ -183,7 +188,12 @@ func (w *KeyboardLEDStateWatcher) readLoop() {
 			newState := HIDLEDState{}
 			newState.fillState(buf[i])
 
-			w.readerToDispatcher <- newState
+			select {
+			case w.readerToDispatcher <- newState:
+			case <-w.ctx.Done():
+				fmt.Println("***Stopped LED reader")
+				return
+			}
 		}
 	}
 	fmt.Println("***Stopped LED reader")
@@ -191,6 +201,19 @@ func (w *KeyboardLEDStateWatcher) readLoop() {
 
 func (w *KeyboardLEDStateWatcher) dispatchLoop() {
 	fmt.Println("***Starting LED dispatcher")
+
+	shutdown := func() {
+		//inform all listeners about the interrupt
+		w.listeners.Lock()
+
+		for l,_ := range w.listeners.m {
+			l.Unregister()
+		}
+		w.listeners.Unlock()
+
+		//close Watcher channels
+		close(w.listenersToAdd)
+	}
 
 	//try to consume a new LEDState (blocking wait if no interrupt)
 	L:
@@ -215,12 +238,22 @@ func (w *KeyboardLEDStateWatcher) dispatchLoop() {
 				// check if there's at least one listener, if not block till a new one is registered
 				// Blocking, in case there's no listener, doesn't align to the usual approach of event driven
 				//
+				//
+				// The wait also ends on cancel. It did not, so a host that set
+				// an LED while no script was listening parked this goroutine
+				// here for good, and every redeploy added another.
 				if len(w.listeners.m) == 0 {
 					//fmt.Println("Waiting fo at least one listener")
-					w.listeners.Lock()
-					w.listeners.m[<-w.listenersToAdd] = true
-					//fmt.Println("At least one listener added")
-					w.listeners.Unlock()
+					select {
+					case l := <-w.listenersToAdd:
+						w.listeners.Lock()
+						w.listeners.m[l] = true
+						//fmt.Println("At least one listener added")
+						w.listeners.Unlock()
+					case <-w.ctx.Done():
+						shutdown()
+						break L
+					}
 				}
 
 				deleteList := make([]*KeyboardLEDStateListener,0)
@@ -259,16 +292,7 @@ func (w *KeyboardLEDStateWatcher) dispatchLoop() {
 				}
 				w.listeners.Unlock()
 			case <- w.ctx.Done():
-				//inform all listeners about the interrupt
-				w.listeners.Lock()
-
-				for l,_ := range w.listeners.m {
-					l.Unregister()
-				}
-				w.listeners.Unlock()
-
-				//close Watcher channels
-				close(w.listenersToAdd)
+				shutdown()
 
 				//End the dispatcher loop
 				break L

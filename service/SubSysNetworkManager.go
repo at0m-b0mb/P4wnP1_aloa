@@ -144,23 +144,27 @@ func (nim *NetworkInterfaceManager) DeploySettings(settings *pb.EthernetInterfac
 		nim.state.InterfacePresent = true
 	}
 
+	// Parse the address BEFORE stopping anything. A typo used to be found
+	// only after the DHCP server was stopped and (with the old parser, never)
+	// after the addresses were flushed -- on usbeth that is the host's link
+	// to the device, gone over one wrong character.
+	var ipNet *net.IPNet
+	if settings.Mode == pb.EthernetInterfaceSettings_MANUAL || settings.Mode == pb.EthernetInterfaceSettings_DHCP_SERVER {
+		if ipNet, err = IpNetFromIPv4AndNetmask(settings.IpAddress4, settings.Netmask4); err != nil {
+			return err
+		}
+	}
+
 	//stop DHCP server / client if still running
 	nim.StopDHCPServer()
 	nim.StopDHCPClient()
 
 	switch settings.Mode {
 	case pb.EthernetInterfaceSettings_MANUAL:
-		//Generate net
-		ipNet, err := IpNetFromIPv4AndNetmask(settings.IpAddress4, settings.Netmask4)
-		if err != nil {
+		log.Printf("Setting Interface %s to IP %s\n", iface.Name, settings.IpAddress4)
+		if err := replaceIPv4(iface, net.ParseIP(settings.IpAddress4), ipNet); err != nil {
 			return err
 		}
-
-		//Flush old IPs
-		netlink.NetworkLinkFlush(iface)
-		//set IP
-		log.Printf("Setting Interface %s to IP %s\n", iface.Name, settings.IpAddress4)
-		netlink.NetworkLinkAddIp(iface, net.ParseIP(settings.IpAddress4), ipNet)
 
 		if settings.Enabled {
 			log.Printf("Setting Interface %s to UP\n", iface.Name)
@@ -183,17 +187,10 @@ func (nim *NetworkInterfaceManager) DeploySettings(settings *pb.EthernetInterfac
 		}
 
 	case pb.EthernetInterfaceSettings_DHCP_SERVER:
-		//Generate net
-		ipNet, err := IpNetFromIPv4AndNetmask(settings.IpAddress4, settings.Netmask4)
-		if err != nil {
+		log.Printf("Setting Interface %s to IP %s\n", iface.Name, settings.IpAddress4)
+		if err := replaceIPv4(iface, net.ParseIP(settings.IpAddress4), ipNet); err != nil {
 			return err
 		}
-
-		//Flush old IPs
-		netlink.NetworkLinkFlush(iface)
-		//set IP
-		log.Printf("Setting Interface %s to IP %s\n", iface.Name, settings.IpAddress4)
-		netlink.NetworkLinkAddIp(iface, net.ParseIP(settings.IpAddress4), ipNet)
 
 		if settings.Enabled {
 			log.Printf("Setting Interface %s to UP\n", iface.Name)
@@ -228,7 +225,14 @@ func (nim *NetworkInterfaceManager) DeploySettings(settings *pb.EthernetInterfac
 			// typical DHCP server configurations for USB Ethernet, the same remote IP should be offered every time)
 			if settings.Name == USB_ETHERNET_BRIDGE_NAME {
 				log.Printf("Reconfiguration of USB Ethernert interface as DHCP server, trying to delete old lease file ...\n")
-				errD := os.Remove(settings.DhcpServerSettings.LeaseFile)
+				// Only the shape the service itself generates: this path
+				// comes from the API, and was removed as root whatever it was.
+				var errD error
+				if lf := settings.DhcpServerSettings.LeaseFile; dhcpLeaseFileAllowed(lf) {
+					errD = os.Remove(lf)
+				} else {
+					errD = fmt.Errorf("lease file %q is not one the service manages", lf)
+				}
 				if errD == nil {
 					log.Println(" ... old lease file deleted successfull")
 				} else {
@@ -296,12 +300,48 @@ func NewNetworkInterfaceManager(nm *NetworkManager, ifaceName string, startupSet
 	nim.LoggerDnsmasq.AddOutput(nim.leaseMonitor)
 
 	nim.state.CurrentSettings = startupSettings
+
+	// The built-in WiFi defaults are a DHCP server on 172.24.0.1. On a radio
+	// the OS holds that is a DHCP server on the operator's own LAN, and it
+	// ran here -- at construction, before any template -- so the startup
+	// template leaving wlan0 alone was not enough: the address and a
+	// dnsmasq were already on it. Same rule, same probe (wifi_os_held.go).
+	// The settings stay recorded, so a WiFi deploy an operator asks for
+	// later still brings the DHCP server up with its access point.
+	if ifaceName == WIFI_ETHERNET_IFACE_NAME {
+		if held, why := probeNetworkManagerHoldsWifi(ifaceName); held {
+			log.Printf("network: %s defaults recorded, not deployed -- %s", ifaceName, why)
+			return
+		}
+	}
 	nim.ReDeploy()
 
 	return
 }
 
 /* HELPER */
+
+// replaceIPv4 swaps the interface's addresses for ip/ipNet. The add's error
+// used to be ignored after a flush, so a refused address left the interface
+// with none at all; now the old IPv4 addresses are put back and the error is
+// returned.
+func replaceIPv4(iface *net.Interface, ip net.IP, ipNet *net.IPNet) error {
+	old, _ := iface.Addrs()
+	netlink.NetworkLinkFlush(iface)
+	err := netlink.NetworkLinkAddIp(iface, ip, ipNet)
+	if err == nil {
+		return nil
+	}
+	for _, a := range old {
+		if n, ok := a.(*net.IPNet); ok && n.IP.To4() != nil {
+			if rerr := netlink.NetworkLinkAddIp(iface, n.IP, &net.IPNet{IP: n.IP.Mask(n.Mask), Mask: n.Mask}); rerr != nil {
+				log.Printf("network: could not restore %s on %s: %v", n, iface.Name, rerr)
+			}
+		}
+	}
+	return fmt.Errorf("setting %s on %s failed: %v", ip, iface.Name, err)
+}
+
 func nameLeaseFileDHCPSrv(nameIface string) (lf string) {
 	return "/tmp/dnsmasq_" + nameIface + ".leases"
 }
@@ -322,9 +362,11 @@ func IpNetFromIPv4AndNetmask(ipv4 string, netmask string) (*net.IPNet, error) {
 		return nil, err
 	}
 
+	// Test the parsed IP. This tested the mask (already checked above), so
+	// a mistyped address went on as a nil IP and was handed to the kernel.
 	ip := net.ParseIP(ipv4)
-	if mask == nil {
-		return nil, errors.New("Couldn't parse IP")
+	if ip == nil || ip.To4() == nil {
+		return nil, fmt.Errorf("Couldn't parse IPv4 address %q", ipv4)
 	}
 
 	netw := ip.Mask(mask)

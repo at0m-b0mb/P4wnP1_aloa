@@ -79,6 +79,19 @@ done
 
 [ "$(id -u)" -eq 0 ] || die "run with sudo"
 
+# Installed from the p4wnp1-aloa .deb? Then apt owns these files, and this is
+# the wrong tool. It would copy units into /etc/systemd/system, where they
+# shadow the package's /usr/lib/systemd/system copies forever -- surviving even
+# a purge -- and install p4wnp1-oled, which no package owns and whose presence
+# makes first boot think an OLED panel is fitted. The pristine payload
+# directory is the marker: nothing but the .deb creates it (first boot uses the
+# same test to tell a package install from an image).
+if [ "$MODE" != check ] && [ -d /usr/share/p4wnp1-aloa/payload ]; then
+    die "P4wnP1 was installed as the p4wnp1-aloa package; update it with apt:
+  sudo apt install ./p4wnp1-aloa_<version>_arm64.deb
+An in-place update here would leave files apt cannot track or remove."
+fi
+
 # Which architecture is this board? The bundle must match or the binaries will
 # not execute, and "Exec format error" is a confusing way to find that out.
 case "$(uname -m)" in

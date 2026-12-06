@@ -85,9 +85,26 @@ func HTTPHandler(m *Manager) http.Handler {
 // maxAuthBodyBytes. http.MaxBytesReader, rather than io.LimitReader, because
 // it also stops the client sending more once the limit is hit instead of
 // silently truncating and leaving the connection to drain.
+//
+// The read also has a deadline. The server sets only ReadHeaderTimeout, so a
+// body could trickle in a byte a minute and hold a goroutine and a socket for
+// as long as the client liked -- before any password is checked, on the one
+// route that has to be reachable without a token. A server-wide ReadTimeout
+// is the wrong tool here: net/http cancels a request's context when that
+// deadline passes, which would cut the console's long-lived event stream and
+// any slow deploy RPC. So the deadline is set for this read alone and lifted
+// once the body is parsed. (A recorder in tests has no deadline to set; the
+// error is ignored there.)
 func decodeLimited(w http.ResponseWriter, r *http.Request, dst interface{}) error {
+	rc := http.NewResponseController(w)
+	_ = rc.SetReadDeadline(time.Now().Add(authBodyReadTimeout))
+	defer rc.SetReadDeadline(time.Time{})
 	return json.NewDecoder(http.MaxBytesReader(w, r.Body, maxAuthBodyBytes)).Decode(dst)
 }
+
+// authBodyReadTimeout bounds reading an auth request body. Bodies here are
+// a few hundred bytes; fifteen seconds is generous on the slowest link.
+const authBodyReadTimeout = 15 * time.Second
 
 // --- JSON helpers ----------------------------------------------------------
 
@@ -324,7 +341,8 @@ func handleChangePassword(m *Manager, w http.ResponseWriter, r *http.Request) {
 	// the admin password and silently logged the operator out of their own
 	// device. Proving possession of a live session is the minimum bar for the
 	// one endpoint that rewrites credentials.
-	if _, err := m.ValidateToken(extractBearer(r)); err != nil {
+	sess, err := m.ValidateToken(extractBearer(r))
+	if err != nil {
 		writeError(w, http.StatusUnauthorized, "a valid bearer token is required to change a password")
 		return
 	}
@@ -336,6 +354,26 @@ func handleChangePassword(m *Manager, w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid JSON body")
 		return
 	}
+	// A session changes its OWN user's password. The username in the body
+	// was trusted as given, so the token proved only that the caller was
+	// signed in as someone -- the device's local-script credential included,
+	// which every startup script holds.
+	if req.Username == "" {
+		req.Username = sess.Username
+	}
+	if req.Username != sess.Username {
+		writeError(w, http.StatusForbidden, "a session can only change its own user's password")
+		return
+	}
+	// The same queue cap as login: this runs the same bcrypt, and without it
+	// the endpoint was a way round maxQueuedLogins.
+	release, admitted := m.AdmitLogin()
+	if !admitted {
+		w.Header().Set("Retry-After", "2")
+		writeError(w, http.StatusServiceUnavailable, "too many logins in progress, try again shortly")
+		return
+	}
+	defer release()
 	if err := m.ChangePassword(r.Context(), req.Username, req.OldPassword, req.NewPassword); err != nil {
 		switch {
 		case errors.Is(err, ErrInvalidCredentials):

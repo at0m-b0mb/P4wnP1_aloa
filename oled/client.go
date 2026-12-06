@@ -676,17 +676,21 @@ func (c *APIClient) LiveAP() (string, string, error) {
 	if err := c.call("GetWiFiState", nil, &wifi); err != nil {
 		return "", "", err
 	}
-	ssid := strings.TrimSpace(wifi.Ssid)
-	if ssid == "" {
-		// The top-level field is what hostapd reports; fall back to the
-		// deployed settings when the radio has not answered yet.
-		ssid = strings.TrimSpace(wifi.CurrentSettings.ApBSS.SSID)
+	// The top-level field is whatever network the radio is on, and it is
+	// only this access point's name while the AP is up. With NetworkManager
+	// holding the radio it is the operator's HOME network -- and preferring
+	// it put WIFI:S:<home SSID>;P:<this AP's key> on the first-run card. So
+	// the deployed AP name, unless the AP is the thing on the air.
+	ssid := strings.TrimSpace(wifi.CurrentSettings.ApBSS.SSID)
+	if live := strings.TrimSpace(wifi.Ssid); wifi.Mode == "AP_UP" && live != "" {
+		ssid = live
 	}
 	return ssid, strings.TrimSpace(wifi.CurrentSettings.ApBSS.PSK), nil
 }
 
 // wifiStateReply is the slice of GetWiFiState the panel needs.
 type wifiStateReply struct {
+	Mode            string `json:"mode"`
 	Ssid            string `json:"ssid"`
 	CurrentSettings struct {
 		ApBSS struct {

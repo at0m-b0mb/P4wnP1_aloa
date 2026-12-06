@@ -1,7 +1,9 @@
 package auth
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -624,5 +626,87 @@ func TestConcurrentLoginsAreBounded(t *testing.T) {
 	}
 	if peak == 0 {
 		t.Error("the probe never observed a login in flight")
+	}
+}
+
+// A wrong old password on changepw must be throttled exactly like a wrong
+// login. It called Store.Verify and slept in its own goroutine, so parallel
+// guesses through a live session cost one delay in total, not one each.
+func TestChangePasswordGuessesAreSerialised(t *testing.T) {
+	store, _ := NewStore(filepath.Join(t.TempDir(), "auth.json"))
+	if err := store.SetPassword("admin", "the-real-password"); err != nil {
+		t.Fatal(err)
+	}
+	m := NewManager(store, NewSessions(), time.Hour)
+	defer m.Close()
+	const n = 3
+	start := time.Now()
+	var wg sync.WaitGroup
+	for i := 0; i < n; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if err := m.ChangePassword(context.Background(), "admin", "a-wrong-guess", "a-brand-new-pw"); !errors.Is(err, ErrInvalidCredentials) {
+				t.Errorf("wrong old password -> %v", err)
+			}
+		}()
+	}
+	wg.Wait()
+	if elapsed := time.Since(start); elapsed < time.Duration(float64(FailedLoginDelay)*n*0.8) {
+		t.Errorf("%d parallel wrong guesses took %v; they were not serialised", n, elapsed)
+	}
+}
+
+// A session may change only its own user's password.
+func TestChangepwIsTiedToTheSessionUser(t *testing.T) {
+	store, _ := NewStore(filepath.Join(t.TempDir(), "auth.json"))
+	for _, u := range []string{"admin", "other"} {
+		if err := store.SetPassword(u, "the-real-password"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	m := NewManager(store, NewSessions(), time.Hour)
+	defer m.Close()
+	srv := httptest.NewServer(HTTPHandler(m))
+	defer srv.Close()
+	sess, err := m.Login(context.Background(), "other", "the-real-password")
+	if err != nil {
+		t.Fatal(err)
+	}
+	post := func(body string) int {
+		req, _ := http.NewRequest(http.MethodPost, srv.URL+"/api/auth/changepw", strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set(HTTPAuthHeader, "Bearer "+sess.Token)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		return resp.StatusCode
+	}
+	if code := post(`{"username":"admin","old_password":"the-real-password","new_password":"a-brand-new-pw"}`); code != http.StatusForbidden {
+		t.Errorf("changing another user's password -> %d, want 403", code)
+	}
+	if !store.Verify("admin", "the-real-password") {
+		t.Fatal("admin's password was changed by another user's session")
+	}
+	// An empty username means the session's own user.
+	if code := post(`{"old_password":"the-real-password","new_password":"a-brand-new-pw"}`); code != http.StatusNoContent {
+		t.Errorf("changing own password with no username -> %d, want 204", code)
+	}
+}
+
+// Lookup hands out a copy, so a caller reading it cannot race the next
+// request sliding the stored expiry forward.
+func TestLookupReturnsACopy(t *testing.T) {
+	s := NewSessions()
+	minted, err := s.Mint("admin", time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a, _ := s.Lookup(minted.Token, time.Hour)
+	b, _ := s.Lookup(minted.Token, time.Hour)
+	if a == b {
+		t.Fatal("two lookups returned the same *Session")
 	}
 }

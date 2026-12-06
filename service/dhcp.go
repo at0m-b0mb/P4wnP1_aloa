@@ -158,7 +158,7 @@ func (nim *NetworkInterfaceManager) StartDHCPServer(configPath string) (err erro
 
 	err = nim.CmdDnsmasq.Start()
 	if err != nil {
-		nim.CmdDnsmasq.Wait()
+		nim.CmdDnsmasq = nil // never started: nothing for a later stop to kill
 		return errors.New(fmt.Sprintf("Error starting dnsmasq '%v'", err))
 	}
 
@@ -202,7 +202,78 @@ func DHCPCreateConfigFile(s *pb.DHCPServerSettings, filename string) (err error)
 	return
 }
 
+// leaseFileRe is the only shape a lease file may have: the default the
+// service and the CLI generate, /tmp/dnsmasq_<iface>.leases.
+var leaseFileRe = regexp.MustCompile(`^/tmp/dnsmasq_[A-Za-z0-9_.-]+\.leases$`)
+
+// dhcpLeaseFileAllowed reports whether a lease file path from the API may be
+// handed to dnsmasq (which writes it as root) or deleted by the service. It
+// was used as given for both, so a signed-in session could have root create
+// or remove any file on the device.
+func dhcpLeaseFileAllowed(path string) bool {
+	return leaseFileRe.MatchString(path) && !strings.Contains(path, "..")
+}
+
+// validateDHCPServerSettings refuses anything that would break out of its
+// line in the dnsmasq config. Every field below is written as "key=value\n",
+// so a line break in any of them adds configuration of the caller's choosing
+// -- and dnsmasq runs dhcp-script as root.
+func validateDHCPServerSettings(s *pb.DHCPServerSettings) error {
+	if s == nil {
+		return errors.New("no DHCP server settings given")
+	}
+	bad := func(what, v string) error {
+		if strings.ContainsAny(v, "\r\n\x00") {
+			return fmt.Errorf("DHCP server setting %s contains a line break", what)
+		}
+		return nil
+	}
+	fields := map[string]string{
+		"listen interface": s.ListenInterface,
+		"callback script":  s.CallbackScript,
+		"lease file":       s.LeaseFile,
+	}
+	for k, v := range fields {
+		if err := bad(k, v); err != nil {
+			return err
+		}
+	}
+	for _, r := range s.Ranges {
+		if r == nil {
+			continue
+		}
+		for _, v := range []string{r.RangeLower, r.RangeUpper, r.LeaseTime} {
+			if err := bad("range", v); err != nil {
+				return err
+			}
+		}
+	}
+	for num, v := range s.Options {
+		if err := bad(fmt.Sprintf("option %d", num), v); err != nil {
+			return err
+		}
+	}
+	for _, h := range s.StaticHosts {
+		if h == nil {
+			continue
+		}
+		if err := bad("static host MAC", h.Mac); err != nil {
+			return err
+		}
+		if err := bad("static host IP", h.Ip); err != nil {
+			return err
+		}
+	}
+	if s.LeaseFile != "" && !dhcpLeaseFileAllowed(s.LeaseFile) {
+		return fmt.Errorf("DHCP lease file %q is not allowed: it must be /tmp/dnsmasq_<interface>.leases", s.LeaseFile)
+	}
+	return nil
+}
+
 func DHCPCreateConfigFileString(s *pb.DHCPServerSettings) (config string, err error) {
+	if err = validateDHCPServerSettings(s); err != nil {
+		return "", err
+	}
 	config = fmt.Sprintf("interface=%s\n", s.ListenInterface)
 	//bind only o the given interface, except suppressed by `doNotBindInterface` option
 	if !s.DoNotBindInterface {

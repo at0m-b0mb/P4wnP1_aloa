@@ -125,11 +125,24 @@ func (m *Manager) Login(ctx context.Context, username, password string) (*Sessio
 	//
 	// Every blocking step below is now cancellable, so a client that leaves
 	// stops costing anything within one step.
+	if err := m.verifyThrottled(ctx, username, password); err != nil {
+		return nil, err
+	}
+	return m.Sessions.Mint(username, m.ttl)
+}
+
+// verifyThrottled is the password check behind both Login and ChangePassword,
+// with all of Login's gating: a bounded number of bcrypt runs at once, and
+// rejections serialised behind FailedLoginDelay. ChangePassword used to call
+// Store.Verify directly and sleep on its own, so any live session -- a stolen
+// token, a forgotten browser tab -- could guess the password in parallel at
+// full speed, outside the limits every login obeys.
+func (m *Manager) verifyThrottled(ctx context.Context, username, password string) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	if err := ctx.Err(); err != nil {
-		return nil, err
+		return err
 	}
 
 	// Hold a slot across the password check itself, so the number of bcrypt
@@ -148,7 +161,7 @@ func (m *Manager) Login(ctx context.Context, username, password string) (*Sessio
 		select {
 		case m.loginSlots <- struct{}{}:
 		case <-ctx.Done():
-			return nil, ctx.Err()
+			return ctx.Err()
 		}
 	}
 	ok := m.Store.Verify(username, password)
@@ -177,27 +190,26 @@ func (m *Manager) Login(ctx context.Context, username, password string) (*Sessio
 		case m.failedLogin <- struct{}{}:
 			defer func() { <-m.failedLogin }()
 		case <-ctx.Done():
-			return nil, ctx.Err()
+			return ctx.Err()
 		}
 		t := time.NewTimer(FailedLoginDelay)
 		defer t.Stop()
 		select {
 		case <-t.C:
 		case <-ctx.Done():
-			return nil, ctx.Err()
+			return ctx.Err()
 		}
-		return nil, ErrInvalidCredentials
+		return ErrInvalidCredentials
 	}
-	return m.Sessions.Mint(username, m.ttl)
+	return nil
 }
 
 // ChangePassword verifies the old password, sets the new one, and revokes
 // all existing sessions (forcing every client to log in again with the new
 // password).
-func (m *Manager) ChangePassword(_ context.Context, username, oldPassword, newPassword string) error {
-	if !m.Store.Verify(username, oldPassword) {
-		time.Sleep(FailedLoginDelay)
-		return ErrInvalidCredentials
+func (m *Manager) ChangePassword(ctx context.Context, username, oldPassword, newPassword string) error {
+	if err := m.verifyThrottled(ctx, username, oldPassword); err != nil {
+		return err
 	}
 	if err := m.Store.SetPassword(username, newPassword); err != nil {
 		return err

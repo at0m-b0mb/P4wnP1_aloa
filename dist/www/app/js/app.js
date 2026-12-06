@@ -227,6 +227,10 @@ function renderThemeSwitch() {
 /* ------------------------------------------------------------ shared state */
 
 const State = {
+  /* Which hardware this is, from /panel/info: 'cardputerzero', or null for an
+     ordinary Pi image (or an engine too old to say). Cached so a reload names
+     the device before the answer arrives. */
+  device: (() => { try { return localStorage.getItem('p4wnp1.device') || null; } catch (_) { return null; } })(),
   usb: null,
   wifi: null,
   eth: null,
@@ -459,7 +463,40 @@ function figure(n, label) {
 
 /* ---------------------------------------------------------------- the views */
 
-const Views = {};
+/* Every view begins by tearing down the last one. go() always did that, but
+   views also re-render THEMSELVES (after a save or delete, on a device event)
+   and those calls skipped it: each re-render of Overview started another
+   live-screen poll on top of the old one, and each Keystrokes save another
+   job poll, until the page was left -- the requests piled up and the screen
+   lagged. Wrapping each view as it is defined makes every way in tear down
+   first. A second teardown from go() finds an empty list and does nothing. */
+const Views = new Proxy({}, {
+  set(target, name, fn) {
+    target[name] = typeof fn === 'function'
+      ? function (...args) { runViewTeardown(); return fn.apply(this, args); }
+      : fn;
+    return true;
+  },
+});
+
+/* --- the device by name ------------------------------------------------- */
+const DEVICE_NAMES = { cardputerzero: 'CardputerZero' };
+function deviceName() { return DEVICE_NAMES[State.device] || null; }
+function brandSub() { return deviceName() ? 'A.L.O.A. \u00B7 ' + deviceName() : 'A.L.O.A.'; }
+
+async function loadDevice() {
+  let device = null;
+  try {
+    const info = await Api.panelInfo();
+    device = (info && DEVICE_NAMES[info.device]) ? info.device : null;
+  } catch (_) {
+    return;  // keep what was cached; an error says nothing about the hardware
+  }
+  State.device = device;
+  try { localStorage.setItem('p4wnp1.device', device || ''); } catch (_) {}
+  const sub = $('#brand-sub');
+  if (sub) sub.textContent = brandSub();
+}
 
 /* --- Overview: what this device is, and what it is doing right now -------
  *
@@ -474,7 +511,7 @@ const CONCEPTS = [
     term: 'The cable',
     view: 'cable',
     plain: 'What the device pretends to be when you plug it into a computer.',
-    detail: 'A Pi can present itself over one USB cable as several devices at once: a keyboard, a mouse, a network adapter, a USB stick, a serial port. The target machine sees ordinary hardware and sets it up without asking. Choosing which of those to present is the first thing you do.',
+    detail: 'This device can present itself over one USB cable as several devices at once: a keyboard, a mouse, a network adapter, a USB stick, a serial port. The target machine sees ordinary hardware and sets it up without asking. Choosing which of those to present is the first thing you do.',
   },
   {
     term: 'Keystrokes',
@@ -504,7 +541,14 @@ function statusTile(value, label, state) {
 
 Views.overview = async function () {
   const main = clear($('#view'));
-  main.append(pageHead('Overview', 'What this device is presenting, and what it is doing right now.'));
+  main.append(pageHead('Overview', deviceName()
+    ? 'What your ' + deviceName() + ' is presenting over USB, and what it is doing right now.'
+    : 'What this device is presenting, and what it is doing right now.'));
+
+  /* On a CardputerZero the device itself comes first: its screen, live, and
+     the keys to drive it, on the page the console opens on. Not awaited, so
+     a slow or missing panel app never holds up the rest of the page. */
+  if (deviceName() === 'CardputerZero') mountDeviceScreen(main, { compact: true });
 
   /* The primer is dismissible and the choice is remembered, so it helps a
      newcomer without nagging someone on their fiftieth engagement. */
@@ -540,6 +584,9 @@ Views.overview = async function () {
   ]);
   State.usb = usb || State.usb;
 
+  /* Left for another page while those were in flight: #view is someone
+     else's now, and insertBefore below would put Overview's cards into it. */
+  if (!statusHost.isConnected) return;
   const tiles = $('#overview-tiles');
   if (!tiles) return;
   clear(tiles);
@@ -587,11 +634,20 @@ function renderPrimer() {
           toast('Hidden. It is still in the Overview if you clear site data.');
         },
       }, 'Dismiss')),
-    h('p.primer-lede',
-      'P4wnP1 is a Raspberry Pi that pretends to be USB devices. Plug it into a computer and ' +
-      'that computer sets it up as a keyboard, a network adapter or a USB stick, without asking anyone. ' +
-      'What you do with that is up to you.'),
+    h('p.primer-lede', deviceName() === 'CardputerZero'
+      ? 'Your CardputerZero runs P4wnP1. Plug its USB-C port into a computer and that computer ' +
+        'sets it up as a keyboard, a network adapter or a USB stick, without asking anyone. ' +
+        'What you do with that is up to you.'
+      : 'P4wnP1 is a Raspberry Pi that pretends to be USB devices. Plug it into a computer and ' +
+        'that computer sets it up as a keyboard, a network adapter or a USB stick, without asking anyone. ' +
+        'What you do with that is up to you.'),
     h('ol.primer-steps',
+      deviceName() === 'CardputerZero' ? h('li',
+        h('strong', 'Use whichever is closer.'),
+        ' Everything here also works from the CardputerZero itself: Tab moves between its pages, ' +
+        'H opens help. Its screen is live at the top of this page; the ',
+        h('a', { href: '#panel', onclick: e => { e.preventDefault(); go('panel'); } }, 'Panel'),
+        ' page has every key, letters included.') : null,
       h('li',
         h('strong', 'Decide what the cable presents.'),
         ' Under Cable, tick the functions you want and deploy. A keyboard lets you type into the host; ' +
@@ -620,6 +676,7 @@ Views.cable = async function () {
        consoleLink() reports 'unknown' rather than guessing. */
     Api.rpc('GetAllDeployedEthernetInterfaceSettings').catch(() => null),
   ]);
+  if (State.view !== 'cable') return;  // left while the reads were out
   State.usb = usb;
   const s = State.usb;
   const link = consoleLink(ifaces, 'usbeth');
@@ -1114,9 +1171,12 @@ Views.keystrokes = async function () {
      and back -- and the Cancel button next to it does nothing because the job
      is already gone. Poll while anything is running, and stop when it is not,
      so an idle console is not making a request every three seconds forever. */
+  /* Every 3 s while something runs; every 15 s when nothing does, so a job
+     started from the device's own screen or by a reflex still shows up. */
+  let idleTicks = 0;
   const poll = setInterval(() => {
     if (State.view !== 'keystrokes') return;
-    if (!State.hidJobs.length) return;
+    if (!State.hidJobs.length && ++idleTicks % 5) return;
     refreshJobs();
   }, 3000);
   onViewTeardown(() => clearInterval(poll));
@@ -1151,6 +1211,13 @@ async function refreshJobs() {
   const host = $('#jobs');
   if (!host) return;
   const r = await guard(() => Api.rpc('HIDGetRunningScriptJobs'), 'list jobs');
+  if (!host.isConnected) return;
+  /* A failed read is not "none running". Saying so hid running payloads,
+     and with an empty list the poll below slowed right down. */
+  if (r === undefined) {
+    clear(host).append(h('div.empty', 'Could not read the running jobs. Checking again shortly.'));
+    return;
+  }
   State.hidJobs = (r && r.ids) || [];
   clear(host);
   if (!State.hidJobs.length) { host.append(h('div.empty', 'None running.')); return; }
@@ -2077,7 +2144,334 @@ Views.loadouts = async function () {
  *   - a press goes to the same handler as a press on the board. There is no
  *     second input path that only remote control exercises.
  */
+/* The live screen and keys, mounted into `container`.
+ *
+ * ONE implementation for both places the device is driven from: the Panel
+ * page (full: every key, the page shortcuts) and the Overview card (compact:
+ * arrows, OK, Esc, Tab, Space, H, and a way to the Panel page). Two copies
+ * would drift, and the one that drifted would be the one a newcomer meets
+ * first.
+ *
+ * Polling starts at once and everything it starts stops on the next view
+ * change, through onViewTeardown. Returns { ready }, the first frame. */
+function mountDeviceScreen(container, opts) {
+  opts = opts || {};
+  const compact = !!opts.compact;
+  const info = opts.info || {};
+  const w = info.width || 320, ht = info.height || 170;
+  /* Ids only on the Panel page, where tests and the palette expect them. The
+     code below never looks anything up by id: it keeps its own elements, so
+     a stale poll can never write into another view's screen. */
+  const id = s => compact ? '' : '#' + s;
+
+  const img = h('img' + id('panel-img') + '.panel-img.panel-img-lcd', {
+    alt: 'The CardputerZero screen', width: w, height: ht,
+    style: 'aspect-ratio:' + w + ' / ' + ht,
+  });
+  const pill = h('span' + id('panel-pill') + '.pill', { role: 'status', 'aria-live': 'polite' },
+    h('span.dot.dot-idle'), 'connecting');
+  const note = h('p' + id('panel-note') + '.field-hint.panel-note', { hidden: true }, '');
+  const focusHint = h('p.field-hint.panel-hint', compact
+    ? 'Click the screen and your keyboard drives the device. Or use the keys.'
+    : 'Click the screen, then type: arrows, Enter, Esc, Tab, Backspace and letters go to the device. '
+      + 'Shift+Tab leaves the screen. On a phone, use the keys below.');
+  const bezel = h('div.panel-bezel.panel-bezel-lcd', {
+    tabindex: '0', role: 'application',
+    'aria-label': 'CardputerZero screen. While focused, keys are sent to the device.',
+  }, img);
+
+  /* Keycaps. Pressed on pointerdown, not click, so a tap answers at once
+     and an arrow or Delete held down repeats like the real key. A click with
+     detail 0 is keyboard activation (Enter/Space on a focused key), which
+     sends once. */
+  const REPEATS = new Set(['up', 'down', 'left', 'right', 'del']);
+  const stops = [];
+  const keyEls = {};
+  const key = (label, name, title, cap, cls) => {
+    const b = h('button.keycap' + (cls || ''), {
+      type: 'button', title: title || label, 'aria-label': title || label, 'data-key': name,
+    }, h('span.keycap-label', label), cap ? h('span.keycap-cap', cap) : null);
+    (keyEls[name] = keyEls[name] || []).push(b);
+    let hold = null, rep = null;
+    const stop = () => { clearTimeout(hold); clearInterval(rep); hold = rep = null; };
+    stops.push(stop);
+    b.addEventListener('pointerdown', ev => {
+      if (ev.button !== 0) return;
+      ev.preventDefault();
+      send(name);
+      if (REPEATS.has(name)) {
+        hold = setTimeout(() => {
+          rep = setInterval(() => { if (stopped) stop(); else send(name, true); }, 150);
+        }, 420);
+      }
+    });
+    ['pointerup', 'pointerleave', 'pointercancel'].forEach(t => b.addEventListener(t, stop));
+    b.addEventListener('click', ev => { if (ev.detail === 0) send(name); });
+    return b;
+  };
+  const dpad = () => h('div.dpad', { role: 'group', 'aria-label': 'Arrows and OK' },
+    key('▲', 'up', 'Up'),
+    key('◀', 'left', 'Left'),
+    key('OK', 'enter', 'Enter: select, confirm', null, '.keycap-ok'),
+    key('▶', 'right', 'Right'),
+    key('▼', 'down', 'Down'));
+
+  if (compact) {
+    container.append(h('section.card.device-card', { 'aria-label': 'Your CardputerZero, live' },
+      h('div.card-head',
+        h('h2.card-title', { style: 'margin:0' }, 'Your CardputerZero'), pill),
+      h('div.device-home',
+        h('div.device-screen', bezel, focusHint, note),
+        h('div.device-keys',
+          h('div.remote.remote-compact',
+            dpad(),
+            h('div.remote-side',
+              key('Esc', 'esc', 'Esc: back', 'back'),
+              key('Tab', 'tab', 'Tab: next page', 'next page'),
+              key('Space', 'space', 'Space: toggle', 'toggle'),
+              key('H', 'help', 'Help: what the keys do on this page', 'help'))),
+          h('button.btn.device-more', { type: 'button', onclick: () => go('panel') },
+            'Open full controls')))));
+  } else {
+    container.append(h('div.grid.two',
+      h('div.card',
+        h('div', { style: 'display:flex;justify-content:space-between;align-items:baseline;margin-bottom:12px' },
+          h('h2.card-title', { style: 'margin:0' }, 'Screen'), pill),
+        bezel, focusHint, note),
+      h('div.card',
+        h('h2.card-title', 'Keys'),
+        h('div.remote',
+          dpad(),
+          h('div.remote-side',
+            key('Esc', 'esc', 'Esc: back', 'back'),
+            key('Tab', 'tab', 'Tab: next page', 'next page'),
+            key('Del', 'del', 'Delete', 'delete'),
+            key('H', 'help', 'Help: what the keys do on this page', 'help'))),
+        key('Space', 'space', 'Space: toggle', 'toggle', '.keycap-space'),
+        h('h2.card-title', { style: 'margin-top:22px' }, 'Page shortcuts'),
+        h('p.field-hint', { style: 'margin:0 0 10px' },
+          'The letters the CardputerZero uses. The bar at the bottom of its screen says which ones the page takes.'),
+        h('div.shortcuts',
+          key('Y', 'y', 'Yes', 'yes'),
+          key('N', 'n', 'No', 'no'),
+          key('S', 's', 'Stop', 'stop'),
+          key('L', 'l', 'Load a stored USB preset (Cable)', 'preset'),
+          key('E', 'e', 'Wi-Fi / Ethernet (Network)', 'Wi-Fi/Eth'),
+          key('B', 'b', 'Use a loadout at boot (Loadouts)', 'boot'),
+          key('Q', 'q', 'Join card: QR, Wi-Fi key, console address (Network)', 'join QR')))));
+  }
+
+  /* The key lights up as it is sent, whether tapped here or typed on the
+     computer's keyboard, so the page answers before the screen does. */
+  function flash(name) {
+    for (const el of keyEls[name] || []) {
+      el.classList.add('is-pressed');
+      setTimeout(() => el.classList.remove('is-pressed'), 130);
+    }
+  }
+
+  let lastURL = null;
+  let stopped = false;
+  const FAST = 500, SLOW = 5000;
+  let delay = FAST;
+
+  function status(kind, label) {
+    clear(pill);
+    pill.append(h('span.dot.dot-' + kind), label);
+  }
+  function say(text) {
+    note.textContent = text;
+    note.hidden = !text;
+  }
+
+  async function refresh() {
+    if (stopped) return;
+    try {
+      const blob = await Api.panelImage();
+      if (stopped) return;
+      const url = URL.createObjectURL(blob);
+      img.src = url;
+      if (lastURL) URL.revokeObjectURL(lastURL);
+      lastURL = url;
+      status('ok', 'live');
+      delay = FAST;
+      say('');
+    } catch (e) {
+      if (stopped) return;
+      if (e && e.status === 409) {
+        delay = FAST;
+        status('idle', 'not mirrored');
+        say('The device is showing its first-run walkthrough with the admin '
+          + 'password. That screen is never mirrored, and keys are refused while it is up, so '
+          + 'nobody can step through it unseen. Finish or skip it on the device.');
+      } else if (e && (e.status === 502 || e.status === 504)) {
+        /* The app is up but this one frame failed: the screen was busy, or
+           took too long to draw. A hiccup, not an outage, so keep the normal
+           pace instead of the 5 s back-off. (The engine used to answer 503
+           for these too, and a single slow frame made the screen look dead.) */
+        delay = FAST;
+        status('idle', 'catching up');
+        say('');
+      } else if (e && e.status === 503) {
+        delay = SLOW;
+        status('bad', 'not running');
+        say('The P4wnP1 app is not open on the CardputerZero. '
+          + 'Open it from the launcher and this page picks it up.');
+      } else {
+        delay = SLOW;
+        status('bad', 'error');
+        say((e && e.message) || 'the screen could not be read');
+      }
+    }
+  }
+
+  /* At most one frame request out at a time. A request made while one is out
+     is not dropped: exactly one more frame follows when it lands, so the last
+     thing asked for is always what ends up on screen. A CM0 renders and
+     encodes each frame on its UI thread, so never ask it for two at once. */
+  let inFlight = false, again = false;
+  async function frame() {
+    if (stopped) return;
+    if (inFlight) { again = true; return; }
+    inFlight = true;
+    try { await refresh(); } finally { inFlight = false; }
+    if (again && !stopped) { again = false; return frame(); }
+  }
+
+  /* One key at a time, in order. Two quick presses sent in parallel could
+     arrive swapped, and Tab-then-Enter is not Enter-then-Tab.
+
+     The frame is asked for the moment the device accepts the key. The panel
+     answers once the key is queued and draws it on its next pass (5 ms), so
+     the old fixed 140 ms wait before refreshing was nearly all idle time.
+     Then a short burst of faster frames catches screens that redraw a moment
+     later, after the panel's own call to the engine returns. */
+  let chain = Promise.resolve();
+  let pending = 0;
+  let lastToast = 0;  // a held key that fails must not stack a toast per repeat
+  function send(name, repeat) {
+    if (stopped) return;
+    /* A held key repeats about 30 times a second, and the device takes keys
+       one at a time. Repeats sent faster than it answers piled up, so the key
+       kept moving after it was let go and a fresh press waited behind the
+       backlog. A repeat is skipped while a key is still on its way. */
+    if (repeat && pending > 0) return;
+    flash(name);
+    try { if (navigator.vibrate) navigator.vibrate(8); } catch (_) {}
+    pending++;
+    chain = chain.then(async () => {
+      try {
+        await Api.panelKey(name);
+      } catch (e) {
+        const now = Date.now();
+        if (now - lastToast >= 2000) {
+          lastToast = now;
+          if (e && e.status === 409) toast('Not while the device shows the admin password', 'bad');
+          else toast(e.message || 'the key was not accepted', 'bad');
+        }
+      } finally {
+        pending--;
+      }
+      burst();
+    });
+  }
+
+  const NAMED = {
+    ArrowUp: 'up', ArrowDown: 'down', ArrowLeft: 'left', ArrowRight: 'right',
+    Enter: 'enter', Escape: 'esc', Tab: 'tab', Backspace: 'del', Delete: 'del', ' ': 'space',
+  };
+  function onKey(ev) {
+    if (ev.ctrlKey || ev.metaKey || ev.altKey) return;  // leave browser shortcuts alone
+    /* Shift+Tab is the way out. Tab and Esc go to the device (it needs both),
+       so without one key left to the browser a keyboard-only user who focused
+       the screen could never leave it. */
+    if (ev.key === 'Tab' && ev.shiftKey) return;
+    let name = NAMED[ev.key];
+    if (!name && ev.key && ev.key.length === 1 && ev.key > ' ' && ev.key < '\x7f') {
+      name = ev.key.toLowerCase();
+    }
+    if (!name) return;
+    ev.preventDefault();
+    send(name, ev.repeat);
+  }
+  bezel.addEventListener('keydown', onKey);
+  img.addEventListener('click', () => bezel.focus());
+
+  /* A hidden tab does not need two frames a second. Overview is the page the
+     console opens on, so it is the page most often left open in a background
+     tab; it checks back slowly and picks up at full speed when shown.
+
+     One timer, re-armed after each frame, so polls never overlap. A key
+     press re-arms it too: the burst starts at once instead of a regular poll
+     landing right behind the key's own frame. No burst while the screen is
+     in an error state; that keeps its slow retry. */
+  const BURST = 120, BURST_FOR = 1000;
+  let burstUntil = 0;
+  let timer = null;
+  function hiddenTab() { return typeof document !== 'undefined' && document.hidden; }
+  function nextDelay() {
+    if (hiddenTab()) return SLOW;
+    return (delay === FAST && Date.now() < burstUntil) ? BURST : delay;
+  }
+  function schedule() {
+    if (stopped) return;
+    if (timer) clearTimeout(timer);
+    timer = setTimeout(async () => {
+      timer = null;
+      if (!hiddenTab()) await frame();
+      schedule();
+    }, nextDelay());
+  }
+  function burst() {
+    if (stopped) return;
+    burstUntil = Date.now() + BURST_FOR;
+    frame();
+    schedule();
+  }
+  onViewTeardown(() => {
+    stopped = true;
+    stops.forEach(f => f());
+    if (timer) clearTimeout(timer);
+    if (lastURL) URL.revokeObjectURL(lastURL);
+  });
+
+  const ready = frame().then(schedule);
+  return { ready };
+}
+
+/* The CardputerZero's own screen and keyboard.
+ *
+ * Same routes as the OLED mirror, a different device behind them: a 320x170
+ * colour LCD run by the p4wnp1-panel app, and a keyboard instead of a
+ * five-way pad. Keys are sent by NAME and go through the panel's own key
+ * handler, so this page can do exactly what the device keyboard can.
+ *
+ * The keyboard is only captured while the screen has focus (click it, or Tab
+ * to it). Grabbing every keystroke on the page would take Tab and Escape away
+ * from the console itself, and a page that eats Tab is a page a keyboard user
+ * cannot leave. */
+async function renderPanelLCD(info) {
+  info = info || {};  // opened directly (palette, a test) rather than via Views.panel
+  const main = clear($('#view'));
+  main.append(pageHead('Panel',
+    'The CardputerZero screen, mirrored, and its keyboard. ' +
+    'A key here is the same key as one pressed on the device.'));
+  await mountDeviceScreen(main, { info }).ready;
+}
+
 Views.panel = async function () {
+  /* Which screen is this? A CardputerZero gets its own view; the OLED HAT and
+     "no panel" keep the original one. An older engine with no /panel/info
+     answers 404, which is the OLED case too. */
+  try {
+    const info = await Api.panelInfo();
+    /* The operator may have moved on while /panel/info was out. Drawing now
+       would wipe the page they went to and poll from it. */
+    if (State.view !== 'panel') return;
+    if (info && info.kind === 'lcd') return renderPanelLCD(info);
+  } catch (_) { /* fall through to the OLED view */ }
+  if (State.view !== 'panel') return;
+
   const main = clear($('#view'));
   main.append(pageHead('Panel',
     'The screen on the device, mirrored, and its eight controls. ' +
@@ -2185,8 +2579,9 @@ Views.panel = async function () {
       } else if (e && e.status === 503) {
         delay = SLOW;
         status('bad', 'no panel');
-        if (n) n.textContent = 'No OLED daemon is running. A plain image has no panel, '
-          + 'and a board with no HAT fitted does not start one.';
+        if (n) n.textContent = 'No panel is answering. A plain image has no panel, and a '
+          + 'board with no HAT fitted does not start one. On a CardputerZero, open the P4wnP1 '
+          + 'app on the device.';
       } else {
         delay = SLOW;
         status('bad', 'error');
@@ -2521,7 +2916,7 @@ function renderConsole() {
       h('nav.rail', { 'aria-label': 'Sections' },
         h('div.brand',
           h('span', { class: 'brand-mark display display-lg' }, 'P4wnP1'),
-          h('span.brand-sub', 'A.L.O.A.')),
+          h('span#brand-sub.brand-sub', brandSub())),
         h('div.nav', ...NAV.map(([v, label]) => h('button.nav-item', {
           type: 'button', 'data-view': v, onclick: () => go(v),
         }, h('span', label), v === 'journal' ? h('span', { class: 'count', id: 'journal-count' }, '0') : null))),
@@ -2552,8 +2947,11 @@ function renderConsole() {
                   + 'the USB gadget stays attached, running scripts keep running, and armed '
                   + 'reflexes keep firing.',
                 consequence: 'Anything you have typed and not saved is lost -- the console keeps '
-                  + 'no drafts -- and getting back in needs the console password, which is in '
-                  + '/root/INITIAL_CREDENTIALS.txt on the device unless it has been changed.',
+                  + 'no drafts -- and getting back in needs the console password. A device with '
+                  + 'a screen showed it once and erased every copy; otherwise it is in '
+                  + '/root/INITIAL_CREDENTIALS.txt unless it has been changed. Lost it? Over SSH: '
+                  + 'sudo p4wnp1-hashpw --username admin --output /etc/p4wnp1/auth.json, then type the '
+                  + 'new password and press Ctrl-D.',
                 confirmLabel: 'Sign out',
               });
               if (!yes) return;
@@ -2565,7 +2963,11 @@ function renderConsole() {
       h('main.main', { id: 'main' }, h('div#view', { tabindex: '-1' }))));
   renderThemeSwitch();
   startStream();
-  go((location.hash || '#overview').slice(1));
+  /* Name the device before the first page draws, so Overview says
+     "your CardputerZero" from the start -- but never hold the console up
+     for it: past a moment the page draws with whatever is known. */
+  const first = (location.hash || '#overview').slice(1);
+  Promise.race([loadDevice(), new Promise(r => setTimeout(r, 1200))]).then(() => go(first));
 }
 
 /* Who is signed in right now.
@@ -2720,8 +3122,10 @@ function renderSignIn(message) {
       h('label.field', h('span.field-label', 'Password'), pass),
       h('button.btn.btn-primary', { id: 'signin-btn', type: 'submit', style: 'width:100%' }, 'Sign in'),
       h('p.field-hint', { style: 'margin-top:16px' },
-        'The initial password is generated on the device at first boot and written to ',
-        h('span.mono', '/root/INITIAL_CREDENTIALS.txt'), '. Read it over SSH.'))));
+        'The initial password is generated on the device at first boot. A device with a '
+          + 'screen (a CardputerZero, or the OLED HAT) shows it there once and then erases it; '
+          + 'otherwise it is in ',
+        h('span.mono', '/root/INITIAL_CREDENTIALS.txt'), ', readable over SSH.'))));
   pass.focus();
 }
 

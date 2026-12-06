@@ -111,3 +111,18 @@ func TestLiveAPIgnoresClientBSSKeys(t *testing.T) {
 		t.Errorf("psk = %q -- that is a client network's key, not this AP's", psk)
 	}
 }
+
+// With NetworkManager holding the radio, the top-level "ssid" is the
+// operator's home network. The join card must still name THIS access point,
+// or it pairs the home SSID with the AP's key.
+func TestLiveAPIgnoresTheStationSSID(t *testing.T) {
+	c := serveFixture(t, []byte(`{"mode":"STA_CONNECTED","ssid":"home-network",
+	  "currentSettings":{"ap_BSS":{"SSID":"configured-ap","PSK":"keykeykey"}}}`))
+	ssid, _, err := c.LiveAP()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ssid != "configured-ap" {
+		t.Errorf("ssid = %q, want the AP's own name, not the network the radio joined", ssid)
+	}
+}

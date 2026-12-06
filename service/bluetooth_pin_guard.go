@@ -132,12 +132,14 @@ func deviceBTPin() (string, error) {
 	// PIN behind. This device is normally switched off by being pulled out of a
 	// USB port, so that is the expected way for it to lose power, not the
 	// exceptional one.
-	tmp := generatedBTPinPath + ".tmp"
-	if err := os.WriteFile(tmp, []byte(pin+"\n"), 0600); err != nil {
-		return "", fmt.Errorf("could not write %s: %w", tmp, err)
-	}
-	if err := os.Rename(tmp, generatedBTPinPath); err != nil {
-		return "", fmt.Errorf("could not install %s: %w", generatedBTPinPath, err)
+	//
+	// And synced, file and folder both (writeFileDurable). A rename alone is
+	// not durable: after a power cut the new name can survive with the data
+	// still unwritten, so the first boot's freshly generated key came back
+	// empty, a different one was generated, and it no longer matched the
+	// first-run card the operator had already been shown.
+	if err := writeFileDurable(generatedBTPinPath, []byte(pin+"\n"), 0600); err != nil {
+		return "", err
 	}
 	log.Printf("Bluetooth: generated a per-device pairing PIN and stored it at %s", generatedBTPinPath)
 	return pin, nil

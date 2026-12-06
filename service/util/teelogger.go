@@ -73,11 +73,18 @@ func (tl *TeeLogger) Write(p []byte) (n int, err error) {
 
 	for _, out := range tl.outs {
 		for written := 0; written < len(outmsg); {
-			len, err := out.Write(outmsg)
+			// The REST of the message. Writing outmsg whole again after a
+			// short write duplicated its start in the log.
+			k, err := out.Write(outmsg[written:])
 			if err != nil {
 				return written, err
 			}
-			written += len
+			if k == 0 {
+				// A writer that takes nothing and reports no error would
+				// spin here forever.
+				return written, io.ErrShortWrite
+			}
+			written += k
 		}
 
 	}

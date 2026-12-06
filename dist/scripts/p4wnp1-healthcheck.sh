@@ -97,11 +97,18 @@ fi
 # ---------------------------------------------------------------------------
 section "3. systemd units"
 # ---------------------------------------------------------------------------
+# install.sh and the image put the units in /etc/systemd/system; the .deb puts
+# them in /usr/lib/systemd/system, where packages belong. Looking only in /etc
+# failed this check on every healthy package install.
 for unit in P4wnP1.service p4wnp1-firstboot.service; do
-    if [[ -f "/etc/systemd/system/$unit" ]]; then
-        say_pass "$unit (installed)"
+    unit_path=""
+    for dir in /etc/systemd/system /usr/lib/systemd/system /lib/systemd/system; do
+        if [[ -f "$dir/$unit" ]]; then unit_path="$dir/$unit"; break; fi
+    done
+    if [[ -n "$unit_path" ]]; then
+        say_pass "$unit (installed: $unit_path)"
     else
-        say_fail "$unit (not in /etc/systemd/system/)"
+        say_fail "$unit (not in /etc/systemd/system/ or /usr/lib/systemd/system/)"
         continue
     fi
     if systemctl is-enabled --quiet "$unit"; then
@@ -246,7 +253,12 @@ if (( LOGIN_TEST == 1 )); then
     if [[ ! -f /root/INITIAL_CREDENTIALS.txt ]]; then
         say_warn "no /root/INITIAL_CREDENTIALS.txt -- can't extract admin creds; skipping"
     else
-        admin_pw=$(awk -F': +' '/Web client admin password/ {print $2}' /root/INITIAL_CREDENTIALS.txt | tr -d ' ')
+        # The web login section writes "  Username:" and "  Password:" lines.
+        # This used to look for "Web client admin password", a label the file
+        # has not used for a long time, so --login-test never logged in. Only
+        # the line that is exactly "Password:" matches: "Operator password:"
+        # and "SSH root password:" are other accounts.
+        admin_pw=$(awk -F': +' '$1 ~ /^ *Password$/ {print $2; exit}' /root/INITIAL_CREDENTIALS.txt | tr -d ' ')
         if [[ -z "$admin_pw" ]]; then
             say_warn "couldn't parse admin password from INITIAL_CREDENTIALS.txt"
         else

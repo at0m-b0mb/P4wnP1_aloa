@@ -4,12 +4,14 @@
 package service
 
 import (
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"github.com/mame82/P4wnP1_aloa/common_web"
 	"github.com/mame82/P4wnP1_aloa/netlink"
 	pb "github.com/mame82/P4wnP1_aloa/proto"
 	"github.com/mame82/P4wnP1_aloa/service/util"
+	"github.com/golang/protobuf/proto"
 	"log"
 	"net"
 	"os"
@@ -88,7 +90,9 @@ func (wSvc *WiFiService) StartHostapd(timeout time.Duration) (err error) {
 	wSvc.CmdHostapd.Stderr = wSvc.LoggerHostapd.LogWriter
 	err = wSvc.CmdHostapd.Start()
 	if err != nil {
-		wSvc.CmdHostapd.Wait()
+		// Forget the command: a Cmd that never started has no Process, and
+		// leaving it set made every later stop dereference that nil.
+		wSvc.CmdHostapd = nil
 		return errors.New(fmt.Sprintf("Error starting hostapd '%v'", err))
 	}
 
@@ -194,7 +198,9 @@ func (wSvc *WiFiService) StopWpaSupplicant() (err error) {
 			}
 		}
 	*/
-	log.Printf("... stopping wpa_supplicant for %s (pid %d)\n", wSvc.IfaceName, wSvc.CmdWpaSupplicant.Process.Pid)
+	if p := wSvc.CmdWpaSupplicant.Process; p != nil {
+		log.Printf("... stopping wpa_supplicant for %s (pid %d)\n", wSvc.IfaceName, p.Pid)
+	}
 	err = ProcSoftKill(wSvc.CmdWpaSupplicant, time.Second*2)
 	if err != nil {
 		return errors.New(eCantStop)
@@ -228,6 +234,10 @@ func (wSvc *WiFiService) StartWpaSupplicant(timeout time.Duration) (err error) {
 
 	err = wSvc.CmdWpaSupplicant.Start()
 	if err != nil {
+		// Forget the command. Left set, with no Process behind it, the next
+		// StopWpaSupplicant read CmdWpaSupplicant.Process.Pid -- a nil
+		// dereference on every WiFi deploy from then on.
+		wSvc.CmdWpaSupplicant = nil
 		return err
 	}
 
@@ -399,6 +409,99 @@ func redactedPSK(psk string) string {
 	return "set"
 }
 
+// validWifiSSID: 1 to 32 bytes (802.11 counts bytes, and an emoji is 3-4 of
+// them), and no control characters -- the SSID is written as a line of the
+// hostapd file.
+func validWifiSSID(ssid string) error {
+	if ssid == "" {
+		return errors.New("the SSID is empty")
+	}
+	if n := len(ssid); n > 32 {
+		return fmt.Errorf("the SSID is %d bytes; 802.11 allows 32 (an emoji costs 3-4 bytes each)", n)
+	}
+	for _, b := range []byte(ssid) {
+		if b < 0x20 || b == 0x7f {
+			return errors.New("the SSID contains a control character (a line break, tab or similar)")
+		}
+	}
+	return nil
+}
+
+// validWifiPSK: a WPA passphrase is 8 to 63 printable ASCII characters, or
+// the key itself as exactly 64 hex digits. Nothing else is a key hostapd or
+// wpa_supplicant accept, and printable-only also keeps line breaks out of
+// the config files.
+func validWifiPSK(psk string) error {
+	if isHexPSK(psk) {
+		return nil
+	}
+	if n := len(psk); n < 8 || n > 63 {
+		return fmt.Errorf("the WiFi password is %d characters; WPA needs 8 to 63 (or 64 hex digits)", n)
+	}
+	for _, b := range []byte(psk) {
+		if b < 0x20 || b > 0x7e {
+			return errors.New("the WiFi password may only contain printable ASCII characters")
+		}
+	}
+	return nil
+}
+
+// isHexPSK reports a raw 256-bit key written as 64 hex digits.
+func isHexPSK(psk string) bool {
+	if len(psk) != 64 {
+		return false
+	}
+	_, err := hex.DecodeString(psk)
+	return err == nil
+}
+
+// validateWifiSettings checks everything a deploy will write, before the
+// deploy stops what is running. Client networks with no SSID are skipped
+// (they can never match a scan), but a plain STA deploy needs at least one.
+func validateWifiSettings(ws *pb.WiFiSettings) error {
+	if ws == nil {
+		return errors.New("no WiFi settings given")
+	}
+	if ws.Disabled {
+		return nil
+	}
+	mode := ws.WorkingMode
+	if mode == pb.WiFiWorkingMode_AP || mode == pb.WiFiWorkingMode_STA_FAILOVER_AP {
+		if ws.Ap_BSS == nil {
+			return errors.New("WiFiSettings don't contain a BSS configuration for an AP")
+		}
+		if err := validWifiSSID(ws.Ap_BSS.SSID); err != nil {
+			return fmt.Errorf("access point: %v", err)
+		}
+		if ws.AuthMode == pb.WiFiAuthMode_WPA2_PSK {
+			if err := validWifiPSK(ws.Ap_BSS.PSK); err != nil {
+				return fmt.Errorf("access point: %v", err)
+			}
+		}
+	}
+	if mode == pb.WiFiWorkingMode_STA || mode == pb.WiFiWorkingMode_STA_FAILOVER_AP {
+		usable := 0
+		for _, bss := range ws.Client_BSSList {
+			if bss == nil || bss.SSID == "" {
+				continue
+			}
+			if err := validWifiSSID(bss.SSID); err != nil {
+				return fmt.Errorf("network %q: %v", bss.SSID, err)
+			}
+			if bss.PSK != "" {
+				if err := validWifiPSK(bss.PSK); err != nil {
+					return fmt.Errorf("network %q: %v", bss.SSID, err)
+				}
+			}
+			usable++
+		}
+		if usable == 0 && mode == pb.WiFiWorkingMode_STA {
+			return errors.New("WiFi mode set to station (STA) but no network to join was given")
+		}
+	}
+	return nil
+}
+
 func (wSvc *WiFiService) DeploySettings(newWifiSettings *pb.WiFiSettings) (wstate *pb.WiFiState, err error) {
 	log.Println("Deploying new WiFi settings...")
 	log.Printf("Settings: %s", describeWifiSettings(newWifiSettings))
@@ -416,6 +519,16 @@ func (wSvc *WiFiService) DeploySettings(newWifiSettings *pb.WiFiSettings) (wstat
 			Get: func() string { return bss.PSK },
 			Set: func(v string) { bss.PSK = v },
 		})
+	}
+
+	// Validate BEFORE tearing anything down. The checks below used to live
+	// in the config writers, which run after wpa_supplicant and hostapd have
+	// been stopped -- so an empty SSID or a 7-character PSK left the device
+	// with no network at all, which over the device's own AP is the only way
+	// in. And a PSK or SSID with a newline in it was written into the hostapd
+	// file as a second line: "x\nwpa=0" turned the AP open.
+	if err = validateWifiSettings(newWifiSettings); err != nil {
+		return wSvc.State, err
 	}
 
 	//ToDo: Dis/Enable nexmon if needed
@@ -748,7 +861,13 @@ func wifiCreateWpaSupplicantConfStringList(bsslist []*pb.WiFiBSSCfg) (config str
 	for _, bss := range bsslist {
 		ssid := bss.SSID
 		psk := bss.PSK
-		if len(psk) > 0 {
+		if isHexPSK(psk) {
+			// A raw key: wpa_passphrase refuses it (it wants 8-63
+			// characters), and none is needed. The SSID is written as hex,
+			// which wpa_supplicant takes unquoted, so no character in it can
+			// end the string early.
+			config += fmt.Sprintf("network={\n\tssid=%x\n\tpsk=%s\n}\n", ssid, psk)
+		} else if len(psk) > 0 {
 			fmt.Println("Connecting WiFi with PSK")
 			// The passphrase goes on STDIN, never in argv.
 			//
@@ -777,9 +896,12 @@ func wifiCreateWpaSupplicantConfStringList(bsslist []*pb.WiFiBSSCfg) (config str
 			config += string(cres)
 		} else {
 			fmt.Println("Connecting WiFi with OPEN AUTH")
+			// The SSID as hex, unquoted: interpolated into ssid="%s", a quote
+			// or line break in a network name ended the string and let the
+			// rest be read as configuration.
 			config += fmt.Sprintf(
 				`network={
-			ssid="%s"
+			ssid=%x
 			key_mgmt=NONE
 		}
 `, ssid)
@@ -809,12 +931,11 @@ func wifiCreateHostapdConfString(ws *pb.WiFiSettings) (config string, err error)
 	// the name they just chose. The distinction matters now that the
 	// default SSID contains an emoji: one of those is four bytes, so eight
 	// of them is already a quarter of the budget.
-	if n := len(ws.Ap_BSS.SSID); n > 32 {
-		return "", fmt.Errorf(
-			"the SSID is %d bytes; 802.11 allows 32 (an emoji costs 3-4 bytes each)", n)
-	}
-	if ws.Ap_BSS.SSID == "" {
-		return "", errors.New("the SSID is empty; hostapd will not start without one")
+	//
+	// validWifiSSID also refuses control characters: this is written as one
+	// line of the config, and a line break would start another.
+	if err := validWifiSSID(ws.Ap_BSS.SSID); err != nil {
+		return "", err
 	}
 
 	config = fmt.Sprintf("interface=%s\n", wifi_if_name)
@@ -842,8 +963,19 @@ func wifiCreateHostapdConfString(ws *pb.WiFiSettings) (config string, err error)
 		//ToDo: check if PSK could be provided encrypted
 		config += fmt.Sprintf("wpa_key_mgmt=WPA-PSK\n") //Use a pre-shared key
 
-		config += fmt.Sprintf("wpa_passphrase=%s\n", ws.Ap_BSS.PSK) //Set PSK
-		config += fmt.Sprintf("rsn_pairwise=CCMP\n")                //Use Use AES, instead of TKIP
+		// Checked again here, not only in DeploySettings, because this is
+		// the line a newline would break out of ("x\nwpa=0" made the AP
+		// open). A 64-hex-digit key goes in as wpa_psk: hostapd refuses it
+		// as a passphrase.
+		if err := validWifiPSK(ws.Ap_BSS.PSK); err != nil {
+			return "", err
+		}
+		if isHexPSK(ws.Ap_BSS.PSK) {
+			config += fmt.Sprintf("wpa_psk=%s\n", ws.Ap_BSS.PSK)
+		} else {
+			config += fmt.Sprintf("wpa_passphrase=%s\n", ws.Ap_BSS.PSK) //Set PSK
+		}
+		config += fmt.Sprintf("rsn_pairwise=CCMP\n") //Use Use AES, instead of TKIP
 	} else {
 		// OPEN SYSTEM ONLY (1), not 3.
 		//
@@ -1005,6 +1137,20 @@ func ParseIwScan(scanresult string) (bsslist []BSS, err error) {
 	return bsslist, nil
 } //ToDo: Create netlink based implementation (not relying on 'iw'): low priority
 
+// StateSnapshot refreshes the state from iw and returns a copy, under the
+// settings lock. GetWiFiState called UpdateStateFromIw with no lock while a
+// deploy could be writing the same fields, and then serialised the shared
+// State while the next refresh wrote it again.
+func (wSvc *WiFiService) StateSnapshot() *pb.WiFiState {
+	wSvc.mutexSettings.Lock()
+	defer wSvc.mutexSettings.Unlock()
+	if err := wSvc.UpdateStateFromIw(); err != nil {
+		log.Println("Couldn't update internal WiFi state:", err)
+	}
+	return proto.Clone(wSvc.State).(*pb.WiFiState)
+}
+
+// UpdateStateFromIw: the caller holds mutexSettings.
 func (wsvc WiFiService) UpdateStateFromIw() (err error) {
 	proc := exec.Command("/sbin/iw", "dev", wsvc.IfaceName, "info")
 	res, err := proc.CombinedOutput()
@@ -1091,8 +1237,11 @@ func (wsvc WiFiService) UpdateStateFromIw() (err error) {
 		wsvc.State.Mode = pb.WiFiStateMode_STA_NOT_CONNECTED
 	}
 
+	// Always written, so it is cleared when iw reports no SSID. It used to be
+	// set only when present, so the last network seen stayed in the state
+	// after the radio left it.
+	wsvc.State.Ssid = strSsid
 	if len(strSsid) > 0 {
-		wsvc.State.Ssid = strSsid
 		if wsvc.State.Mode == pb.WiFiStateMode_STA_NOT_CONNECTED {
 			wsvc.State.Mode = pb.WiFiStateMode_STA_CONNECTED // when a SSID is present, the wifi interface is connected to an AP
 		}
@@ -1157,6 +1306,17 @@ func ProcSoftKill(cmd *exec.Cmd, timeToKill time.Duration) (err error) {
 		//timeout exceeded, send SIGKILL
 		//fmt.Println("TIMEOUT, SENDING SIGKILL")
 		cmd.Process.Kill()
-		return nil
+		// And wait for it to be gone. Returning straight after the signal
+		// let the caller start the replacement while the old daemon still
+		// held the interface and its control socket, and the new one failed.
+		select {
+		case <-hasExitted:
+			return nil
+		case <-time.After(2 * time.Second):
+			// Stuck in the kernel; nothing more to do from here. Not an
+			// error, as before: callers would keep a dead Cmd and retry it.
+			log.Printf("... pid %d did not exit within 2s of SIGKILL", cmd.Process.Pid)
+			return nil
+		}
 	}
 }

@@ -284,6 +284,14 @@ func run(app *oled.App, disp oled.Display, fb *oled.Framebuffer, in oled.Input, 
 			// A press from the web console. Identical to a press on the
 			// board from here down, so there is no second code path that
 			// only remote control exercises.
+			//
+			// Except one thing: a secret on screen takes no remote presses.
+			// The mirror refuses them too, but it judges by the last frame
+			// published; this is the view actually on top now.
+			if app.ShowingSecret() {
+				log.Printf("panel: remote %s dropped, a secret screen is showing", b)
+				continue
+			}
 			app.Handle(b)
 			if app.Quitting() {
 				return

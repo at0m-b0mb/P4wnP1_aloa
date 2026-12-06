@@ -133,6 +133,13 @@ func (m* Mouse) MoveTo(x,y float64) (err error) {
 
 
 func (m* Mouse) MoveStepped(x,y int16) (err error) {
+	return m.MoveSteppedUntil(x, y, nil)
+}
+
+// MoveSteppedUntil is MoveStepped, asking stop() before each step and
+// returning ErrIrq once it says true -- up to 32767 steps is a long time for
+// a cancelled job to keep moving the host's pointer.
+func (m* Mouse) MoveSteppedUntil(x,y int16, stop func() bool) (err error) {
 	xf := float64(x)
 	yf := float64(y)
 	steps := math.Max(math.Abs(xf), math.Abs(yf))
@@ -143,6 +150,11 @@ func (m* Mouse) MoveStepped(x,y int16) (err error) {
 	curY := int16(0)
 
 	for curStep := 1; curStep <= int(steps); curStep++ {
+		if stop != nil && stop() {
+			m.axis[0] = 0
+			m.axis[1] = 0
+			return ErrIrq
+		}
 		desiredX := int16(round(dx * float64(curStep)))
 		desiredY := int16(round(dy * float64(curStep)))
 

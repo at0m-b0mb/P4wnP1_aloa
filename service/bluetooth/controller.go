@@ -250,7 +250,9 @@ func (c *Controller) UpdateSettingsFromChangedControllerInformation(newCi *btmgm
 		}
 	}
 	if currentCi.CurrentSettings.FastConnectable != newCi.CurrentSettings.FastConnectable {
-		err := c.SetFastConnectable(newCi.CurrentSettings.Connectable)
+		// FastConnectable, not Connectable: this compared one setting and
+		// deployed the other.
+		err := c.SetFastConnectable(newCi.CurrentSettings.FastConnectable)
 		if err != nil {
 			fmt.Println("Error setting bluetooth FastConnectable")
 			currentCi, _ = c.ReadControllerInformation()
@@ -474,10 +476,10 @@ func (c *Controller) CheckUUIDList(uuidsToCheck []string) (res []bool, err error
 func (c *Controller) GetPathDevices() (results []dbus.ObjectPath, err error) {
 	// grab DBus object path of all available Adapters (=controller) from DBus API
 	om, err := dbusHelper.NewObjectManager()
-	defer om.Close()
 	if err != nil {
 		return nil, err
 	}
+	defer om.Close() // after the check: see FindFirstAvailableController
 	pathDevices, err := om.GetAllObjectsPathOfInterface(toolz.DBusNameDevice1Interface)
 	if err != nil {
 		return nil, err
@@ -563,11 +565,16 @@ func FindFirstAvailableController() (ctl *Controller, err error) {
 	}
 
 	// grab DBus object path of all available Adapters (=controller) from DBus API
+	// Error first, THEN the deferred Close. The other order closed a nil
+	// ObjectManager whenever the D-Bus connection failed -- which it does on
+	// a boot where the engine (Before=sysinit.target) asks before BlueZ is
+	// on the bus -- and the panic took the whole service down. systemd's
+	// restart hid it: the second start, five seconds later, found BlueZ.
 	om, err := dbusHelper.NewObjectManager()
-	defer om.Close()
 	if err != nil {
 		return nil, err
 	}
+	defer om.Close()
 	pathAdapters, err := om.GetAllObjectsPathOfInterface(toolz.DBusNameAdapter1Interface)
 	if err != nil {
 		return nil, err

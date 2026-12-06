@@ -326,7 +326,14 @@ func (tam *TriggerActionManager) executeAction(evt *pb.Event, ta *pb.TriggerActi
 	case *pb.TriggerAction_DeploySettingsTemplate:
 		go tam.executeActionDeploySettingsTemplate(evt, ta, tt, at, actionType.DeploySettingsTemplate)
 	case *pb.TriggerAction_GroupSend:
-		tam.executeActionGroupSend(evt, ta, tt, at, actionType.GroupSend)
+		// In a goroutine, like the actions above. This runs inside
+		// processTriggerEvent, on the trigger engine's only consumer of its
+		// event queue, and Emit blocks until the dispatcher takes the event.
+		// The dispatcher in turn blocks delivering to this engine's queue,
+		// which never loss-drops -- so two triggers that send to each other's
+		// group filled the queue and froze the event system, and with it
+		// every RPC that emits a state-change event.
+		go tam.executeActionGroupSend(evt, ta, tt, at, actionType.GroupSend)
 	case *pb.TriggerAction_GpioOut:
 		tam.executeActionGPIOOut(evt, ta, tt, at, actionType.GpioOut)
 	}
@@ -458,7 +465,14 @@ func (tam *TriggerActionManager) executeActionStartHidScript(evt *pb.Event, ta *
 
 	fmt.Printf("Trigger '%s' fired -> executing action '%s' ('%s')\n", triggerName, actionName, action.ScriptName)
 
-	scriptPath := common.PATH_HID_SCRIPTS + "/" + action.ScriptName
+	// Confined like HIDRunScript: the name comes from a stored trigger action,
+	// which any console session can write, and "../../etc/shadow" was joined
+	// on as given -- then read by root and typed into the host.
+	scriptPath, perr := safeJoinUnderBase(common.PATH_HID_SCRIPTS, action.ScriptName)
+	if perr != nil {
+		fmt.Printf("Couldn't start HIDScript: %v\n", perr)
+		return
+	}
 	preScript := fmt.Sprintf("var TRIGGER=%s;\n", jsStringLiteral(triggerName))
 
 	switch tt {
@@ -535,7 +549,13 @@ func (tam *TriggerActionManager) executeActionBashScript(evt *pb.Event, ta *pb.T
 	triggerName := triggerTypeString[tt]
 	actionName := actionTypeString[at]
 
-	scriptPath := common.PATH_BASH_SCRIPTS + "/" + action.ScriptName
+	// Confined to the script folder: the name comes from a stored trigger
+	// action, and a "../" in it ran any executable on the device as root.
+	scriptPath, perr := safeJoinUnderBase(common.PATH_BASH_SCRIPTS, action.ScriptName)
+	if perr != nil {
+		fmt.Printf("Trigger '%s' fired, but bash script '%s' was refused: %v\n", triggerName, action.ScriptName, perr)
+		return
+	}
 	env := []string{
 		fmt.Sprintf("TRIGGER=%s", triggerName),
 	}

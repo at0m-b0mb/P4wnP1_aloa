@@ -104,7 +104,32 @@ func (gm *UsbGadgetManager) HandleEvent(event hid.Event) {
 	gm.RootSvc.SubSysEvent.Emit(ConstructEventHID(event))
 }
 
+// HidDevicePaths returns the /dev nodes of the HID functions, read under the
+// deploy lock. DeployGadgetSettings rewrites State.DevicePath while holding
+// it, and reading the map without the lock is the runtime's fatal
+// "concurrent map read and map write" -- not a panic, so no recover saves it.
+func (gm *UsbGadgetManager) HidDevicePaths() (keyboard, mouse, raw string) {
+	gm.gadgetSettingsLock.Lock()
+	defer gm.gadgetSettingsLock.Unlock()
+	return gm.State.DevicePath[USB_FUNCTION_HID_KEYBOARD_name],
+		gm.State.DevicePath[USB_FUNCTION_HID_MOUSE_name],
+		gm.State.DevicePath[USB_FUNCTION_HID_RAW_name]
+}
+
 func (gm *UsbGadgetManager) HidScriptUsable() error {
+	_, err := gm.hidController()
+	return err
+}
+
+// hidController returns the current HID controller, or ErrHidNotUsable.
+//
+// Callers must use the controller this returns, not read gm.hidCtl again
+// afterwards. Checking under the lock and then dereferencing the field
+// without it was a race: a deploy that disables HID sets the field to nil in
+// between, and the nil dereference lands in a trigger-action goroutine that
+// has no recover, which takes the whole service down. An old controller that
+// a deploy aborted in the meantime only makes the call fail.
+func (gm *UsbGadgetManager) hidController() (*hid.HIDController, error) {
 	// Fix: If a TriggerAction fires a HIDScript during Deployment of GadgetSettings, this method is called
 	// upfront, to check if mouse or keyboard are up
 	// We avoid returning false, if Deployment is still going on (undefined state), so we block
@@ -112,18 +137,18 @@ func (gm *UsbGadgetManager) HidScriptUsable() error {
 	defer gm.gadgetSettingsLock.Unlock()
 
 	if gm.hidCtl == nil {
-		return ErrHidNotUsable
+		return nil, ErrHidNotUsable
 	}
-	return nil
+	return gm.hidCtl, nil
 }
 
 func (gm *UsbGadgetManager) HidScriptRun(ctx context.Context, scriptContent string) (result interface{}, err error) {
-	err = gm.HidScriptUsable()
+	hc, err := gm.hidController()
 	if err != nil {
 		return
 	}
 
-	scriptVal, err := gm.hidCtl.RunScript(ctx, scriptContent, true)
+	scriptVal, err := hc.RunScript(ctx, scriptContent, true)
 	if err != nil {
 		return nil, err
 	}
@@ -132,22 +157,22 @@ func (gm *UsbGadgetManager) HidScriptRun(ctx context.Context, scriptContent stri
 }
 
 func (gm *UsbGadgetManager) HidScriptStartBackground(ctx context.Context, scriptContent string) (job *hid.AsyncOttoJob, err error) {
-	err = gm.HidScriptUsable()
+	hc, err := gm.hidController()
 	if err != nil {
 		return
 	}
 
-	return gm.hidCtl.StartScriptAsBackgroundJob(ctx, scriptContent, true)
+	return hc.StartScriptAsBackgroundJob(ctx, scriptContent, true)
 }
 
 // WaitBackgroundJobResult(ctx context.Context, job *AsyncOttoJob) (val otto.Value, err error) {
 func (gm *UsbGadgetManager) HidScriptWaitBackgroundJobResult(ctx context.Context, job *hid.AsyncOttoJob) (result interface{}, err error) {
-	err = gm.HidScriptUsable()
+	hc, err := gm.hidController()
 	if err != nil {
 		return
 	}
 
-	scriptVal, err := gm.hidCtl.WaitBackgroundJobResult(ctx, job)
+	scriptVal, err := hc.WaitBackgroundJobResult(ctx, job)
 	if err != nil {
 		return nil, err
 	}
@@ -156,30 +181,30 @@ func (gm *UsbGadgetManager) HidScriptWaitBackgroundJobResult(ctx context.Context
 }
 
 func (gm *UsbGadgetManager) HidScriptGetBackgroundJobByID(id int) (job *hid.AsyncOttoJob, err error) {
-	err = gm.HidScriptUsable()
+	hc, err := gm.hidController()
 	if err != nil {
 		return
 	}
 
-	return gm.hidCtl.GetBackgroundJobByID(id)
+	return hc.GetBackgroundJobByID(id)
 }
 
 func (gm *UsbGadgetManager) HidScriptGetAllRunningBackgroundJobs() (jobs []*hid.AsyncOttoJob, err error) {
-	err = gm.HidScriptUsable()
+	hc, err := gm.hidController()
 	if err != nil {
 		return
 	}
 
-	return gm.hidCtl.GetAllBackgroundJobs()
+	return hc.GetAllBackgroundJobs()
 }
 
 func (gm *UsbGadgetManager) HidScriptCancelAllRunningBackgroundJobs() (err error) {
-	err = gm.HidScriptUsable()
+	hc, err := gm.hidController()
 	if err != nil {
 		return
 	}
 
-	gm.hidCtl.CancelAllBackgroundJobs()
+	hc.CancelAllBackgroundJobs()
 	return
 }
 
@@ -276,6 +301,13 @@ func ValidateGadgetSetting(gs *pb.GadgetSettings) error {
 		return errors.New("USB Mass Storage is enabled but no ums_settings were supplied " +
 			"(it needs a backing image file)")
 	}
+	// Refuse a bad image NAME here, before anything is torn down: a deploy
+	// that fails halfway leaves the host with no gadget at all.
+	if gs.Use_UMS {
+		if _, err := umsBackingPath(gs.UmsSettings.File, gs.UmsSettings.Cdrom); err != nil {
+			return err
+		}
+	}
 
 	//check endpoint consumption
 	sumEp := 0
@@ -317,6 +349,20 @@ func ValidateGadgetSetting(gs *pb.GadgetSettings) error {
 		!gs.Use_UMS &&
 		!gs.Use_SERIAL {
 		return errors.New("if the composite gadget isn't disabled, as least one function has to be enabled")
+	}
+
+	// The FILE behind the image name is checked here too (missing, a symlink
+	// out of the folder, not a regular file). That check used to run only
+	// while building the new gadget, after the HID controller was aborted and
+	// the old gadget destroyed, so a typo in the image name cost the host
+	// every USB function rather than just being refused. Last, so a request
+	// that is also over the endpoint budget is refused for that.
+	if gs.Use_UMS {
+		if file, _ := umsBackingPath(gs.UmsSettings.File, gs.UmsSettings.Cdrom); file != "" {
+			if _, err := umsResolveImage(file, gs.UmsSettings.Cdrom); err != nil {
+				return err
+			}
+		}
 	}
 
 	return nil
@@ -656,35 +702,106 @@ func (gm *UsbGadgetManager) ParseGadgetState(gadgetName string) (result *pb.Gadg
 
 }
 
-// This command is working on the active gadget directly, so changes aren't reflected back
-// to the GadgetSettingsState
-// umsBackingPath turns the name the operator chose into the absolute path the
-// kernel needs.
+// umsBackingPath turns the image name the operator chose into the absolute
+// path the kernel needs, and REFUSES anything that is not a plain image name.
+//
+// History, because both halves of this cost something on real hardware:
 //
 // The two callers used to disagree. DeployGadgetSettings prefixed the image
 // directory; MountUMSFile wrote the caller's string unchanged. Since
 // ListUmsImageFlashdrive and ListUmsImageCdrom both return BARE NAMES, the
-// natural call -- pick a name from the list, mount it -- could only ever fail,
-// with the kernel reporting ENOENT against the configfs attribute rather than
-// against the image. One function now, so they cannot drift again.
+// natural call -- pick a name from the list, mount it -- could only ever fail.
+// One function now, so they cannot drift again.
 //
-// An empty name is passed through, and means "no media". Note that it must
-// NOT then be written to lun.0/file as an empty string: this comment used to
-// claim that writing "" DETACHES the LUN, and that is wrong. The kernel
-// rejects a zero-length write to that attribute with EFAULT, which cost a
-// deploy on real hardware. Ejecting is done by writing "\n" (mountUMSInto),
-// and when building a fresh function there is nothing to eject at all
-// (DeployGadgetSettings). An absolute path is honoured, for an image kept
-// somewhere else.
-func umsBackingPath(name string, cdrom bool) string {
-	if name == "" || filepath.IsAbs(name) {
-		return name
+// An empty name means "no media" and is passed through. It must NOT then be
+// written to lun.0/file as an empty string: the kernel rejects a zero-length
+// write to that attribute with EFAULT. Ejecting is done by writing "\n"
+// (mountUMSInto); a freshly built function has nothing to eject.
+//
+// CONFINEMENT (2026-12-06). This used to honour an absolute path "for an image
+// kept somewhere else", and joined a relative one without checking it stayed
+// put. That made the USB disk a way out of every folder rule the console
+// otherwise enforces (FSReadFile/FSWriteFile go through
+// resolveAccessibleFolder): a signed-in console user could hand the attached
+// host /etc/shadow, the boot partition or the whole SD card (/dev/mmcblk0),
+// and a flash-drive LUN is READ-WRITE (lun.0/ro is 0). Now a name must be a
+// single file name with the extension its listing RPC shows, and
+// umsResolveImage checks the file behind it -- after following symlinks --
+// is a regular file inside the image folder. To use an image from elsewhere,
+// copy it into the folder.
+func umsBackingPath(name string, cdrom bool) (string, error) {
+	if name == "" {
+		return "", nil
 	}
-	dir := common.PATH_IMAGE_FLASHDRIVE
+	dir, exts := umsImageDir(cdrom)
+	if strings.ContainsAny(name, "/\\\x00") || name == "." || name == ".." ||
+		strings.HasPrefix(name, ".") {
+		return "", fmt.Errorf("USB Mass Storage image %q is not allowed: give the name of an "+
+			"image in %s, not a path", name, dir)
+	}
+	lower := strings.ToLower(name)
+	okExt := false
+	for _, e := range exts {
+		if strings.HasSuffix(lower, e) {
+			okExt = true
+		}
+	}
+	if !okExt {
+		kind := "a flash drive"
+		if cdrom {
+			kind = "a CD-ROM"
+		}
+		return "", fmt.Errorf("USB Mass Storage image %q is not allowed as %s: the name must "+
+			"end in %s", name, kind, strings.Join(exts, " or "))
+	}
+	return filepath.Join(dir, name), nil
+}
+
+// umsImageDir is the folder and the extensions the listing RPCs use, so a
+// name the console was shown is always one it may mount.
+func umsImageDir(cdrom bool) (string, []string) {
 	if cdrom {
-		dir = common.PATH_IMAGE_CDROM
+		return umsCdromDir, []string{".iso"}
 	}
-	return filepath.Join(dir, name)
+	return umsFlashdriveDir, []string{".img", ".bin"}
+}
+
+// Variables, not the constants directly, so the tests can point the resolver
+// at a temporary folder and plant symlinks and devices in it.
+var (
+	umsFlashdriveDir = common.PATH_IMAGE_FLASHDRIVE
+	umsCdromDir      = common.PATH_IMAGE_CDROM
+)
+
+// umsResolveImage checks the file behind a path from umsBackingPath and
+// returns its real location: it must exist, be a REGULAR file (not a block
+// device, not a directory) and, with every symlink followed, still lie inside
+// the image folder. A symlink in the folder pointing at /dev/mmcblk0 is the
+// same escape as the absolute path was.
+func umsResolveImage(path string, cdrom bool) (string, error) {
+	dir, _ := umsImageDir(cdrom)
+	realDir, err := filepath.EvalSymlinks(dir)
+	if err != nil {
+		return "", fmt.Errorf("USB Mass Storage image folder %s cannot be used: %v", dir, err)
+	}
+	real, err := filepath.EvalSymlinks(path)
+	if err != nil {
+		return "", fmt.Errorf("USB Mass Storage image %q cannot be used: %v", filepath.Base(path), err)
+	}
+	if rel, rerr := filepath.Rel(realDir, real); rerr != nil || rel == "." ||
+		strings.HasPrefix(rel, ".."+string(filepath.Separator)) || rel == ".." || filepath.IsAbs(rel) {
+		return "", fmt.Errorf("USB Mass Storage image %q is not allowed: it resolves outside %s",
+			filepath.Base(path), dir)
+	}
+	fi, err := os.Stat(real)
+	if err != nil {
+		return "", fmt.Errorf("USB Mass Storage image %q cannot be used: %v", filepath.Base(path), err)
+	}
+	if !fi.Mode().IsRegular() {
+		return "", fmt.Errorf("USB Mass Storage image %q is not allowed: it is not a regular file",
+			filepath.Base(path))
+	}
+	return real, nil
 }
 
 func MountUMSFile(filename string, cdrom bool) error {
@@ -700,13 +817,16 @@ func MountUMSFile(filename string, cdrom bool) error {
 	//
 	// An absolute path is still honoured, for a caller mounting an image
 	// from somewhere else.
-	filename = umsBackingPath(filename, cdrom)
+	filename, err := umsBackingPath(filename, cdrom)
+	if err != nil {
+		return err
+	}
 	// An empty string is meaningful: it detaches the LUN. Anything else has
-	// to exist, and saying so here beats the kernel's bare ENOENT, which
-	// names the configfs attribute rather than the image the operator chose.
+	// to exist inside the image folder, and saying so here beats the kernel's
+	// bare ENOENT, which names the configfs attribute rather than the image.
 	if filename != "" {
-		if _, err := os.Stat(filename); err != nil {
-			return fmt.Errorf("USB Mass Storage image %q cannot be used: %v", filename, err)
+		if filename, err = umsResolveImage(filename, cdrom); err != nil {
+			return err
 		}
 	}
 	funcdir := USB_GADGET_DIR + "/functions/mass_storage.ms1"
@@ -821,6 +941,9 @@ func (gm *UsbGadgetManager) DeployGadgetSettings(settings *pb.GadgetSettings) (e
 	defer gm.gadgetSettingsLock.Unlock()
 	//fmt.Println("DeployGadgetSettings beyond lock ...")
 
+	if settings == nil {
+		return errors.New("no gadget settings given")
+	}
 	err = ValidateGadgetSetting(settings)
 	if err != nil {
 		return
@@ -829,6 +952,11 @@ func (gm *UsbGadgetManager) DeployGadgetSettings(settings *pb.GadgetSettings) (e
 	//Crash fix: abort HID controller before destorying gadget, to avoid crashes by attempting to close filedescriptors of non existent files
 	if gm.hidCtl != nil {
 		gm.hidCtl.Abort()
+		// Forget it as soon as it is aborted. A deploy that fails below, or
+		// one with the gadget disabled, never reaches the code that replaces
+		// it, and an aborted controller left in place made HidScriptUsable
+		// report HID as available when it was not.
+		gm.hidCtl = nil
 	}
 
 	fmt.Println("... deconstruct old gadget")
@@ -1020,10 +1148,13 @@ func (gm *UsbGadgetManager) DeployGadgetSettings(settings *pb.GadgetSettings) (e
 		// the console said success and the host saw no disk. The read-back
 		// then reported the backing file as "." , because filepath.Base("")
 		// is ".", which is not a filename anyone would recognise as "empty".
-		file := umsBackingPath(settings.UmsSettings.File, settings.UmsSettings.Cdrom)
+		file, perr := umsBackingPath(settings.UmsSettings.File, settings.UmsSettings.Cdrom)
+		if perr != nil {
+			return perr
+		}
 		if file != "" {
-			if _, serr := os.Stat(file); serr != nil {
-				return fmt.Errorf("USB Mass Storage image %q cannot be used: %v", file, serr)
+			if file, perr = umsResolveImage(file, settings.UmsSettings.Cdrom); perr != nil {
+				return perr
 			}
 			// Only write when there is something to write. An EMPTY string
 			// here is not "attach no media" -- it is EFAULT. The kernel's

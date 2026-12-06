@@ -4,6 +4,8 @@
 package service
 
 import (
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -104,6 +106,11 @@ func TestValidateGadgetSettingAcceptsCompositionsThatFit(t *testing.T) {
 			return g
 		}},
 		{"networks + mass storage (6)", func() *pb.GadgetSettings {
+			// The image must exist now: validation checks the file too.
+			flash, _ := withImageDirs(t)
+			if err := os.WriteFile(filepath.Join(flash, "test.bin"), []byte("x"), 0644); err != nil {
+				t.Fatal(err)
+			}
 			g := validSettings()
 			g.Use_UMS = true
 			g.UmsSettings = &pb.GadgetSettingsUMS{File: "test.bin"}

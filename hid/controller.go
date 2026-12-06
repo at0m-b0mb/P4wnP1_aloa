@@ -16,11 +16,23 @@ import (
 const (
 	MAX_VM = 8
 
+	// maxFinishedJobs bounds finishedJobs. Results are fetched right after a
+	// job ends, so a short memory is enough, and it must not grow with every
+	// trigger that fires over weeks of uptime.
+	maxFinishedJobs = 32
 )
 
 var (
 	globalJobList = make(map[*AsyncOttoJob]bool)
 	globalJobListMutex = sync.Mutex{}
+
+	// finishedJobs keeps the last few jobs that have stopped, oldest first,
+	// guarded by globalJobListMutex. A job used to be dropped from every list
+	// the moment it ended, and the panel and the console both wait for a job
+	// to leave the running list BEFORE asking for its result -- so the result
+	// was always "job not found". The running list still shows only running
+	// jobs; lookups by ID fall back to this.
+	finishedJobs []*AsyncOttoJob
 
 	hidControllerReuse *HIDController
 
@@ -166,10 +178,13 @@ func (ctl *HIDController) Abort()  {
 	})
 }
 
+// NextUnusedVM CLAIMS the first idle VM and returns it; the caller must run a
+// job on it (runClaimed). Finding an idle VM and marking it busy used to be
+// separate steps, so two jobs started together could be handed the same VM.
 func (ctl *HIDController) NextUnusedVM() (vm *AsyncOttoVM, err error) {
 	//iterate over pool
 	for _,avm := range ctl.vmPool {
-		if !avm.IsWorking() {
+		if avm.tryClaim() {
 			//return first non-working vm
 			return avm, nil //free to be used
 		}
@@ -201,6 +216,13 @@ func (ctl *HIDController) GetBackgroundJobByID(id int) (job *AsyncOttoJob, err e
 		if j.Id == id {
 			job = j
 			break
+		}
+	}
+	if job == nil {
+		for _, j := range finishedJobs {
+			if j.Id == id {
+				job = j
+			}
 		}
 	}
 	globalJobListMutex.Unlock()
@@ -247,8 +269,14 @@ func (ctl *HIDController) StartScriptAsBackgroundJob(ctx context.Context,script 
 	}
 
 	//try to run script async
-	job,err = avm.RunAsync(ctx,script,anonymousSelfInvoked)
-	if err != nil { return nil, err }
+	job = avm.runClaimed(ctx,script,anonymousSelfInvoked)
+
+	// Into the list BEFORE announcing it. JOB_STARTED was emitted first, and
+	// a client that re-lists running jobs on that event -- the console does --
+	// read the list in between and showed "0 running" for a job that was.
+	globalJobListMutex.Lock()
+	globalJobList[job] = true
+	globalJobListMutex.Unlock()
 
 	ctl.emitEvent(Event{
 		Job:job,
@@ -266,16 +294,14 @@ func (ctl *HIDController) StartScriptAsBackgroundJob(ctx context.Context,script 
 		Message:"Script started",
 	})
 
-	//add job to global list
-	globalJobListMutex.Lock()
-	globalJobList[job] = true
-	globalJobListMutex.Unlock()
-
-	//ad go routine which monitors context of the job, to remove it from global list, once done or interrupted
+	// Watch for the job to STOP, and only then move it from the running list
+	// to finishedJobs. This used to fire on job.ctx being done, which is the
+	// cancel REQUEST: the job vanished from the list while the VM was still
+	// typing into the host.
 	go func() {
 		//fmt.Printf("StartScriptAsBackgroundJob: started finish watcher for job %d\n",job.Id)
 		select {
-		case <- job.ctx.Done():
+		case <- job.finishedNotify:
 			fmt.Printf("StartScriptAsBackgroundJob: Job %d finished or interrupted, removing from global list\n",job.Id)
 
 			ctl.emitEvent(Event{
@@ -286,9 +312,12 @@ func (ctl *HIDController) StartScriptAsBackgroundJob(ctx context.Context,script 
 				//ScriptSource:script,
 			})
 
-			//remove job from global list after result has been retrieved
 			globalJobListMutex.Lock()
 			delete(globalJobList,job)
+			finishedJobs = append(finishedJobs, job)
+			if len(finishedJobs) > maxFinishedJobs {
+				finishedJobs = append([]*AsyncOttoJob(nil), finishedJobs[len(finishedJobs)-maxFinishedJobs:]...)
+			}
 			globalJobListMutex.Unlock()
 
 		}
@@ -299,7 +328,7 @@ func (ctl *HIDController) StartScriptAsBackgroundJob(ctx context.Context,script 
 
 func (ctl *HIDController) WaitBackgroundJobResult(ctx context.Context, job *AsyncOttoJob) (val otto.Value, err error) {
 	globalJobListMutex.Lock()
-	if !globalJobList[job] {
+	if !globalJobList[job] && !jobIsFinishedLocked(job) {
 		err = errors.New(fmt.Sprintf("Tried to retrieve results of job with id %d failed, because it is not in the list of background jobs", job.Id))
 	}
 	globalJobListMutex.Unlock()
@@ -320,6 +349,19 @@ func (ctl *HIDController) WaitBackgroundJobResult(ctx context.Context, job *Asyn
 }
 
 
+func jobIsFinishedLocked(job *AsyncOttoJob) bool {
+	for _, j := range finishedJobs {
+		if j == job {
+			return true
+		}
+	}
+	return false
+}
+
+// CancelAllBackgroundJobs asks every running job to stop. The jobs stay in the
+// running list until they actually have; the watcher in
+// StartScriptAsBackgroundJob moves each one out as it ends. Emptying the list
+// here hid jobs that were still running.
 func (ctl *HIDController) CancelAllBackgroundJobs() {
 	globalJobListMutex.Lock()
 	oldList := globalJobList
@@ -336,7 +378,6 @@ func (ctl *HIDController) CancelAllBackgroundJobs() {
 		})
 		*/
 	}
-	globalJobList = make(map[*AsyncOttoJob]bool) //Create new empty list
 	globalJobListMutex.Unlock()
 
 }
@@ -391,7 +432,9 @@ func (ctl *HIDController) jsType(call otto.FunctionCall) (res otto.Value) {
 	// the content. The same reasoning retired `%+v` on a proto carrying a PSK
 	// elsewhere in this tree.
 	log.Printf("HIDScript type: typing %d characters on HID keyboard device '%s'\n", len(outStr), ctl.Keyboard.DevicePath)
-	err = ctl.Keyboard.StringToPressKeySequence(outStr)
+	stop, interrupt := interruptCheck(call)
+	err = ctl.Keyboard.StringToPressKeySequenceUntil(outStr, stop)
+	interrupt() // a cancel arrived mid-string: end the job here, as delay() does
 	if err != nil {
 		// The ERROR is what a reader needs here, and it used to be dropped
 		// while the secret was printed -- exactly the wrong way round.
@@ -771,7 +814,33 @@ func (ctl *HIDController) jsMoveStepped(call otto.FunctionCall) (res otto.Value)
 	} else { y = int(ly) }
 	x16 := int16(x)
 	y16 := int16(y)
-	ctl.Mouse.MoveStepped(x16,y16)
+	stop, interrupt := interruptCheck(call)
+	ctl.Mouse.MoveSteppedUntil(x16,y16, stop)
+	interrupt()
+	return
+}
+
+// interruptCheck lets a long native call notice a job cancel. otto delivers a
+// cancel by queueing a function on vm.Interrupt and running it between JS
+// statements, so a single type() or moveStepped() never saw it. stop() takes
+// a queued interrupt without blocking; interrupt() then runs it, which halts
+// the job exactly the way jsDelay does.
+func interruptCheck(call otto.FunctionCall) (stop func() bool, interrupt func()) {
+	var pending func()
+	stop = func() bool {
+		select {
+		case f := <-call.Otto.Interrupt:
+			pending = f
+			return true
+		default:
+			return false
+		}
+	}
+	interrupt = func() {
+		if pending != nil {
+			pending()
+		}
+	}
 	return
 }
 

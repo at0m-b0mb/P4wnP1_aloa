@@ -249,6 +249,14 @@ func (kbd *HIDKeyboard) StringToKeyCombo(comboStr string) (result *KeyboardOutRe
 }
 
 func (kbd *HIDKeyboard) StringToPressKeySequence(str string) (err error) {
+	return kbd.StringToPressKeySequenceUntil(str, nil)
+}
+
+// StringToPressKeySequenceUntil types str, asking stop() before each
+// character and returning ErrIrq once it says true. Without it a cancelled
+// job's type() kept typing the whole string into the host -- a long one for
+// minutes -- because nothing in the loop ever looked at the cancel.
+func (kbd *HIDKeyboard) StringToPressKeySequenceUntil(str string, stop func() bool) (err error) {
 
 	//ToDo: Check if keyboard device file exists
 	if kbd.ActiveLanguageLayout == nil {
@@ -256,6 +264,9 @@ func (kbd *HIDKeyboard) StringToPressKeySequence(str string) (err error) {
 	}
 	pos := 0
 	for _,runeVal := range str {
+		if stop != nil && stop() {
+			return ErrIrq
+		}
 		pos++
 		strRune := string(runeVal)
 		if reports,found := kbd.ActiveLanguageLayout.Mapping[strRune]; found {

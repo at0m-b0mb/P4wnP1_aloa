@@ -10,7 +10,10 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
+
+	pb "github.com/mame82/P4wnP1_aloa/proto"
 )
 
 // Audit finding C2. The Bluetooth pairing PIN was the literal "1337" in three
@@ -275,5 +278,28 @@ func TestNoHardcodedPinSurvivesInTheTree(t *testing.T) {
 	}
 	for _, o := range offenders {
 		t.Errorf("hardcoded Bluetooth PIN outside the guard: %s", o)
+	}
+}
+
+// Settings from the API missing a sub-message must be refused before they are
+// stored as the startup defaults, which a goroutine with no recover reads.
+func TestBluetoothDefaultsRefuseHalfFormedSettings(t *testing.T) {
+	bt := &BtService{serviceAvailableLock: &sync.Mutex{}, defaultSettings: GetDefaultBluetoothSettings()}
+	before := bt.getDefaultSettings()
+	for name, s := range map[string]*pb.BluetoothSettings{
+		"nil":                nil,
+		"no Ci":              {As: &pb.BluetoothAgentSettings{}},
+		"no CurrentSettings": {As: &pb.BluetoothAgentSettings{}, Ci: &pb.BluetoothControllerInformation{}},
+		"no As":              {Ci: &pb.BluetoothControllerInformation{CurrentSettings: &pb.BluetoothControllerSettings{}}},
+	} {
+		if err := bt.ReplaceDefaultSettings(s); err == nil {
+			t.Errorf("%s: stored as the defaults", name)
+		}
+	}
+	if bt.getDefaultSettings() != before {
+		t.Fatal("a refused request replaced the defaults")
+	}
+	if err := bt.ReplaceDefaultSettings(GetDefaultBluetoothSettings()); err != nil {
+		t.Errorf("the shipped defaults were refused: %v", err)
 	}
 }

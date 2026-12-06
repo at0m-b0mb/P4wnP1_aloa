@@ -190,6 +190,13 @@ func TestMirrorNeverServesTheCredentialsScreen(t *testing.T) {
 
 	app.Push(NewFirstRunView(c))
 
+	// No blind presses either: a few known ones would confirm or erase the
+	// credentials for the person standing at the device.
+	paint(src, app, fb)
+	if status, _ := ask(t, sock, "PRESS press"); !strings.HasPrefix(status, "NO ") {
+		t.Fatalf("PRESS was accepted while a secret was on screen: %q", status)
+	}
+
 	// Every page of it, including the ones holding the passwords.
 	for page := 0; page < 4; page++ {
 		paint(src, app, fb)

@@ -1,5 +1,70 @@
 # changelog
 
+## v0.9.1 -- 2026-12-06 -- installs as a package beside the OS, and a signed-in session is no longer root
+
+v0.9.0 assumed it owned the whole device. This release is the one the
+CardputerZero panel installs as an ordinary Debian package on a stock OS, and
+most of it is what that exposed: an engine that took the Wi-Fi from
+NetworkManager at boot, a first boot that rotated the owner's root password and
+SSH host keys, and several API inputs a signed-in session could use to make
+root read or write files it chose. Existing installs update in place with
+`p4wnp1-update`; the images are still v0.9.0's (flash one, then update).
+
+### A signed-in session could reach root (fixed)
+
+- **Mass storage served any file.** `umsBackingPath` honoured absolute paths
+  and `../`, so a console session could hand the USB host `/etc/shadow` or the
+  whole SD card (`/dev/mmcblk0`) read-write. Images are now bare names only,
+  the extension must match the kind, the resolved file must be a regular file
+  inside its folder after following symlinks, and the check runs before the
+  current gadget is torn down.
+- **DHCP settings wrote dnsmasq configuration.** Every field is written as one
+  `key=value` line, so a line break in any of them added configuration of the
+  caller's choosing, and dnsmasq runs `dhcp-script` as root. Fields with line
+  breaks are refused, and the lease file must be `/tmp/dnsmasq_<iface>.leases`
+  (it was used as given, so root would create or delete any path).
+- **Change-password trusted the username in the body.** Any live session,
+  including the device's own local-script token, could set any user's
+  password. A session now changes only its own, and the old-password check
+  goes through the same throttle and bcrypt queue as login (it used to sleep
+  on its own goroutine, so parallel guesses cost one delay in total).
+- **The auth body had no read deadline**, so a client trickling bytes held a
+  goroutine and a socket before any password was checked.
+
+### Living beside NetworkManager
+
+- The startup deploy no longer puts hostapd, 172.24.0.1 and a DHCP server on
+  `wlan0` when NetworkManager holds it as the uplink (it was serving DHCP on
+  the owner's home LAN). The access point's identity is still recorded, so the
+  panel's join code and sharing hotspot have something to broadcast.
+  `servicestart.sh` has the same guard.
+- First boot recognises a package install and leaves the root password, SSH
+  host keys, accounts and the boot partition alone. It used to rotate them,
+  which looked like a man-in-the-middle the next time the owner used ssh.
+- Generated passwords and keys use an alphabet without look-alikes
+  (no l/I/1 or 0/O), because they are read off a 1.9-inch screen.
+
+### Reliability
+
+- One misbehaving payload ends that job, not the root service that owns USB,
+  Wi-Fi and the console. Two triggers firing together can no longer run two
+  scripts on one VM; job IDs are atomic; finished jobs keep their last 32
+  results instead of vanishing.
+- Gadget redeploys no longer leak two goroutines each (LED watcher and read
+  loop); Wi-Fi and Ethernet settings are validated before teardown, not after.
+- A Bluetooth controller error no longer panics on a nil pointer.
+- `p4wnp1-healthcheck` finds units in `/usr/lib/systemd/system` and its
+  `--login-test` logs in again; `p4wnp1-update` refuses to run on a package
+  install, where apt owns the files.
+
+### The CardputerZero panel
+
+The engine serves the panel's screen and keys to the web console
+(`/panel.png`, `/panel/press`, `/panel/info`, all behind login) and refuses
+both while the panel is showing the first-boot admin password, so a remote
+viewer can neither see it nor press the key that erases it. The live view
+refetches on each key instead of polling every 500 ms.
+
 ## v0.9.0 -- 2026-11-26 -- you can update without losing your work, and the journal stops collecting your payloads
 
 v0.8.0 could only be installed by flashing a card, which costs the operator

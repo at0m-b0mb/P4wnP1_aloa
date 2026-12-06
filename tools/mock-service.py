@@ -15,6 +15,8 @@ So this one rejects a malformed request the way the real service does.
 """
 import base64
 import json
+import os
+import socket
 import time
 from http.server import ThreadingHTTPServer, SimpleHTTPRequestHandler
 from pathlib import Path
@@ -298,6 +300,34 @@ RPC = {
 }
 
 
+# --- the CardputerZero panel, passed through ---------------------------------
+#
+# P4WNP1_MOCK_LCD_SOCKET=/path/to/mirror.sock points the Panel page at a
+# running p4wnp1-panel (the desktop simulator, started with
+# P4WNP1_MIRROR_SOCKET set to the same path). The page then shows and drives
+# the real panel app, through the same line protocol the engine speaks.
+LCD_SOCKET = os.environ.get("P4WNP1_MOCK_LCD_SOCKET", "")
+
+
+def lcd_ask(cmd):
+    """(status, payload) from the panel, or (None, error text)."""
+    try:
+        c = socket.socket(socket.AF_UNIX)
+        c.settimeout(2.5)
+        c.connect(LCD_SOCKET)
+        c.sendall((cmd + "\n").encode())
+        f = c.makefile("rb")
+        head = f.readline().decode().strip()
+        body = b""
+        if head.startswith("OK "):
+            body = f.read(int(head[3:]))
+            head = "OK"
+        c.close()
+        return head, body
+    except OSError as e:
+        return None, str(e)
+
+
 # --- the OLED panel mirror -------------------------------------------------
 #
 # The Panel view polls /api/v1/panel.png twice a second. Without this the
@@ -387,6 +417,19 @@ class Handler(SimpleHTTPRequestHandler):
             if b.get("username") == USER and b.get("password") == PASS:
                 return self._json(200, {"token": TOKEN, "expires_at": int(time.time()) + 86400})
             return self._json(401, {"error": "invalid credentials"})
+        if path == "/api/v1/panel/press" and LCD_SOCKET:
+            if not self._authed():
+                return self._json(401, {"error": "unauthenticated"})
+            b = self._body() or {}
+            name = b.get("key") or b.get("button") or ""
+            head, body = lcd_ask("KEY " + name)
+            if head is None:
+                return self._json(503, {"error": "no panel: " + body})
+            if head == "OK":
+                return self._json(200, {"pressed": name})
+            if head.startswith("NO "):
+                return self._json(409, {"error": head[3:]})
+            return self._json(400, {"error": head[4:] if head.startswith("ERR ") else head})
         if path == "/api/v1/panel/press":
             if not self._authed():
                 return self._json(401, {"error": "unauthenticated"})
@@ -430,6 +473,29 @@ class Handler(SimpleHTTPRequestHandler):
             if not self._authed():
                 return self._json(401, {"error": "unauthenticated"})
             return self._json(200, {"methods": sorted(RPC)})
+        if path == "/api/v1/panel/info":
+            if not self._authed():
+                return self._json(401, {"error": "unauthenticated"})
+            if LCD_SOCKET:
+                return self._json(200, {"kind": "lcd", "width": 320, "height": 170, "device": "cardputerzero"})
+            return self._json(200, {"kind": "oled", "width": 128, "height": 64})
+        if path == "/api/v1/panel.png" and LCD_SOCKET:
+            if not self._authed():
+                return self._json(401, {"error": "unauthenticated"})
+            head, body = lcd_ask("SCREEN")
+            if head is None:
+                return self._json(503, {"error": "no panel: " + body})
+            if head.startswith("NO "):
+                return self._json(409, {"error": head[3:]})
+            if head != "OK":
+                return self._json(502, {"error": head})
+            self.send_response(200)
+            self.send_header("Content-Type", "image/png")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(body)
+            return
         if path == "/api/v1/panel.png":
             if not self._authed():
                 return self._json(401, {"error": "unauthenticated"})

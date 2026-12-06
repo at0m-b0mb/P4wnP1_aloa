@@ -107,7 +107,8 @@ var umsMissingLogged sync.Map
 
 func (s *server) ListUmsImageFlashdrive(ctx context.Context, e *pb.Empty) (sa *pb.StringMessageArray, err error) {
 	sa = &pb.StringMessageArray{}
-	scripts, err := listImages(common.PATH_IMAGE_FLASHDRIVE, ".img", ".bin")
+	dir, exts := umsImageDir(false)
+	scripts, err := listImages(dir, exts...)
 	if err != nil {
 		return sa, err
 	}
@@ -117,7 +118,8 @@ func (s *server) ListUmsImageFlashdrive(ctx context.Context, e *pb.Empty) (sa *p
 
 func (s *server) ListUmsImageCdrom(ctx context.Context, e *pb.Empty) (sa *pb.StringMessageArray, err error) {
 	sa = &pb.StringMessageArray{}
-	scripts, err := listImages(common.PATH_IMAGE_CDROM, ".iso")
+	dir, exts := umsImageDir(true)
+	scripts, err := listImages(dir, exts...)
 	if err != nil {
 		return sa, err
 	}
@@ -418,8 +420,23 @@ func (s *server) DeployMasterTemplate(ctx context.Context, mt *pb.MasterTemplate
 			return e
 		})
 	}
+	// Who holds the radio, asked once, and only for the service's own startup
+	// deploy. See wifi_os_held.go.
+	osHoldsWifi, osWhy := false, ""
+	if isBootDeploy(ctx) {
+		osHoldsWifi, osWhy = probeNetworkManagerHoldsWifi(WIFI_ETHERNET_IFACE_NAME)
+	}
+
 	for _, nnw := range mt.TemplateNamesNetwork {
 		name := nnw
+		// The access point's DHCP server goes with the access point: on an
+		// interface the OS holds it would serve the operator's own LAN.
+		if osHoldsWifi {
+			if eis, gerr := s.GetStoredEthernetInterfaceSettings(ctx, &pb.StringMessage{Msg: name}); gerr == nil && eis.Name == WIFI_ETHERNET_IFACE_NAME {
+				log.Printf("master template: network %s left alone -- %s", name, osWhy)
+				continue
+			}
+		}
 		try("network "+name, false, func() error {
 			_, e := s.DeployStoredEthernetInterfaceSettings(ctx, &pb.StringMessage{Msg: name})
 			return e
@@ -435,7 +452,28 @@ func (s *server) DeployMasterTemplate(ctx context.Context, mt *pb.MasterTemplate
 			return bluetoothDeployErr(e)
 		})
 	}
-	if len(mt.TemplateNameWifi) > 0 {
+	if len(mt.TemplateNameWifi) > 0 && osHoldsWifi {
+		// Skipped, and counted as a link that is UP: the radio carries the
+		// network the OS joined, which is a way in. The fallback script
+		// exists to make a device reachable and could only fight the OS for
+		// this radio (it leaves wlan0 alone too, for the same reason), so a
+		// failed USB gadget beside it is reported, not "repaired" -- the rule
+		// startupNeedsFallback already applies to one link up, one down.
+		attempted++
+		skipped++
+		linksAttempted++
+		linksUp++
+		log.Printf("master template: wifi %s left alone -- %s", mt.TemplateNameWifi, osWhy)
+		// Configured, not deployed: GetWiFiState still has to report the
+		// access point's name and key, because the panel's join code and its
+		// sharing hotspot both take them from there. Left empty, the hotspot
+		// had nothing to broadcast.
+		if ws, gerr := s.GetStoredWifiSettings(ctx, &pb.StringMessage{Msg: mt.TemplateNameWifi}); gerr != nil {
+			log.Printf("master template: could not read wifi %s to record it: %v", mt.TemplateNameWifi, gerr)
+		} else if s.rootSvc.SubSysWifi != nil {
+			s.rootSvc.SubSysWifi.AdoptSettings(ws)
+		}
+	} else if len(mt.TemplateNameWifi) > 0 {
 		try("wifi "+mt.TemplateNameWifi, true, func() error {
 			_, e := s.DeployStoredWifiSettings(ctx, &pb.StringMessage{Msg: mt.TemplateNameWifi})
 			return e
@@ -604,7 +642,11 @@ func (s *server) FireActionGroupSend(ctx context.Context, gs *pb.ActionGroupSend
 func (s *server) DeployBluetoothSettings(ctx context.Context, settings *pb.BluetoothSettings) (resultSettings *pb.BluetoothSettings, err error) {
 	defer s.rootSvc.SubSysEvent.Emit(ConstructEventNotifyStateChange(common_web.STATE_CHANGE_EVT_TYPE_BLUETOOTH))
 	//Overwrite default settings, in case the bluetooth sub system comes up later
-	s.rootSvc.SubSysBluetooth.ReplaceDefaultSettings(settings)
+	// (validated there: nothing half-formed is stored for the startup
+	// goroutine to trip over later)
+	if err = s.rootSvc.SubSysBluetooth.ReplaceDefaultSettings(settings); err != nil {
+		return &pb.BluetoothSettings{}, err
+	}
 
 	as := settings.As
 	ci := settings.Ci
@@ -733,7 +775,20 @@ func (s *server) DBRestore(ctx context.Context, filename *pb.StringMessage) (e *
 	if lext := strings.ToLower(ext); lext != ".db" {
 		fname = fname + ".db"
 	}
-	err = s.rootSvc.SubSysDataStore.Restore(common.PATH_DATA_STORE_BACKUP+"/"+fname, true)
+	// Same containment as DBBackup: the name came off the wire, and
+	// "../../somewhere/x.db" or a symlink in the backup folder used to load
+	// any file the root service could read. And only a regular file -- a FIFO
+	// planted under that name makes the open block forever, holding the RPC.
+	safePath, err := safeJoinUnderBase(common.PATH_DATA_STORE_BACKUP, fname)
+	if err != nil {
+		return e, err
+	}
+	if fi, serr := os.Stat(safePath); serr != nil {
+		return e, serr
+	} else if !fi.Mode().IsRegular() {
+		return e, fmt.Errorf("backup %q is not a regular file", filename.Msg)
+	}
+	err = s.rootSvc.SubSysDataStore.Restore(safePath, true)
 	return
 }
 
@@ -1030,10 +1085,7 @@ func (s *server) GetWiFiState(ctx context.Context, empty *pb.Empty) (wstate *pb.
 	if s.rootSvc.SubSysWifi == nil {
 		return nil, status.Error(codes.Unavailable, errWifiUnavailable)
 	}
-	s.rootSvc.SubSysWifi.UpdateStateFromIw()
-
-	st := s.rootSvc.SubSysWifi.State
-	return st, nil
+	return s.rootSvc.SubSysWifi.StateSnapshot(), nil
 }
 
 // ListenWiFiStateChanges was never implemented and its body was
@@ -1182,8 +1234,21 @@ func (s *server) FSGetFileInfo(ctx context.Context, req *pb.FileInfoRequest) (re
 
 func (s *server) FSCreateTempDirOrFile(ctx context.Context, req *pb.TempDirOrFileRequest) (resp *pb.TempDirOrFileResponse, err error) {
 	resp = &pb.TempDirOrFileResponse{}
+	// req.Dir used to go straight to MkdirTemp/CreateTemp, so a console
+	// session could create root-owned files and folders anywhere. Confine it
+	// to the folders the other file RPCs can reach. Empty means /tmp, which is
+	// what both the web console and the CLI send (and what os.TempDir gave
+	// before, the service running with no TMPDIR set).
+	dir := req.Dir
+	if dir == "" {
+		dir = "/tmp"
+	}
+	dir, err = safePathInAllowlist(dir, "/tmp", common.PATH_HID_SCRIPTS, common.PATH_BASH_SCRIPTS)
+	if err != nil {
+		return resp, err
+	}
 	if req.OnlyFolder {
-		name, err := os.MkdirTemp(req.Dir, req.Prefix)
+		name, err := os.MkdirTemp(dir, req.Prefix)
 		if err != nil {
 			return resp, err
 		}
@@ -1191,7 +1256,7 @@ func (s *server) FSCreateTempDirOrFile(ctx context.Context, req *pb.TempDirOrFil
 		return resp, err
 	} else {
 		var f *os.File
-		f, err = os.CreateTemp(req.Dir, req.Prefix)
+		f, err = os.CreateTemp(dir, req.Prefix)
 		if err != nil {
 			return resp, err
 		}
@@ -1457,9 +1522,7 @@ func (s *server) GetDeployedGadgetSetting(ctx context.Context, e *pb.Empty) (gs 
 		return
 	}
 
-	gs.DevPathHidKeyboard = s.rootSvc.SubSysUSB.State.DevicePath[USB_FUNCTION_HID_KEYBOARD_name]
-	gs.DevPathHidMouse = s.rootSvc.SubSysUSB.State.DevicePath[USB_FUNCTION_HID_MOUSE_name]
-	gs.DevPathHidRaw = s.rootSvc.SubSysUSB.State.DevicePath[USB_FUNCTION_HID_RAW_name]
+	gs.DevPathHidKeyboard, gs.DevPathHidMouse, gs.DevPathHidRaw = s.rootSvc.SubSysUSB.HidDevicePaths()
 
 	return
 }
@@ -1467,13 +1530,24 @@ func (s *server) GetDeployedGadgetSetting(ctx context.Context, e *pb.Empty) (gs 
 func (s *server) DeployGadgetSetting(ctx context.Context, newGs *pb.GadgetSettings) (gs *pb.GadgetSettings, err error) {
 	log.Printf("Called DeployGadgetSettings\n")
 	defer s.rootSvc.SubSysEvent.Emit(ConstructEventNotifyStateChange(common_web.STATE_CHANGE_EVT_TYPE_USB))
-	gs_backup, _ := s.rootSvc.SubSysUSB.ParseGadgetState(USB_GADGET_NAME)
+	gs_backup, errBackup := s.rootSvc.SubSysUSB.ParseGadgetState(USB_GADGET_NAME)
 
 	errg := s.rootSvc.SubSysUSB.DeployGadgetSettings(newGs)
 	err = nil
 	if errg != nil {
-		err = usbStatus(fmt.Errorf("Deploying new gadget settings failed, reverted to old ones: %w", errg))
-		s.rootSvc.SubSysUSB.DeployGadgetSettings(gs_backup) //We don't catch the error, as the old settings should have been working
+		// Revert only to settings that were actually read. With no gadget
+		// deployed (or an unreadable one) the backup is nil, and deploying
+		// nil was a nil dereference -- reachable at boot through
+		// DeployStoredMasterTemplate, where nothing recovers it.
+		if gs_backup == nil {
+			log.Printf("Deploying new gadget settings failed and there is nothing to revert to (%v)", errBackup)
+			err = usbStatus(fmt.Errorf("Deploying new gadget settings failed: %w", errg))
+		} else {
+			err = usbStatus(fmt.Errorf("Deploying new gadget settings failed, reverted to old ones: %w", errg))
+			if errRevert := s.rootSvc.SubSysUSB.DeployGadgetSettings(gs_backup); errRevert != nil {
+				log.Printf("Reverting to the previous gadget settings failed too: %v", errRevert)
+			}
+		}
 	}
 
 	gs, _ = s.rootSvc.SubSysUSB.ParseGadgetState(USB_GADGET_NAME) //Return settings from deployed gadget
@@ -1795,7 +1869,7 @@ func (srv *server) StartRpcServerAndWeb(host string, gRPCPort string, webPort st
 
 	go func() {
 		if err_http := http_srv.ListenAndServe(); err_http != nil {
-			log.Fatal(err)
+			log.Fatal(err_http)
 		}
 	}()
 	log.Printf("P4wnP1 gRPC-web server listening on %s", http_srv.Addr)

@@ -72,7 +72,13 @@ func (sc *ValueSequenceChecker) Check(val int32) bool {
 				return true
 			}
 		} else {
-			sc.currentPos = 0 // rewind if no out-of-order allowed
+			// Rewind if no out-of-order allowed -- but not all the way to
+			// zero blindly. The value that broke the sequence can itself be
+			// the start of a new attempt: for (1 2), the input 1 1 2 must
+			// match, and resetting to 0 threw away the second 1. What is kept
+			// is the longest tail of what was just seen (the matched prefix
+			// plus this value) that is also a prefix of the sequence.
+			sc.currentPos = sc.restartPos(val)
 		}
 	case ValueSeqType_AND:
 		if remaining, exists := sc.valuesHitCountMap[val]; exists {
@@ -109,6 +115,29 @@ func (sc *ValueSequenceChecker) Check(val int32) bool {
 	}
 
 	return false
+}
+
+// restartPos is where an EXACT_SEQUENCE resumes after val failed to match at
+// currentPos. The input so far ended with values[:currentPos] followed by
+// val; it returns the length of the longest proper suffix of that which is
+// also a prefix of values. Sequences are a handful of values, so the plain
+// search is fine.
+func (sc *ValueSequenceChecker) restartPos(val int32) int {
+	seen := append(append([]int32(nil), sc.values[:sc.currentPos]...), val)
+	for start := 1; start < len(seen); start++ {
+		tail := seen[start:]
+		match := true
+		for i, v := range tail {
+			if sc.values[i] != v {
+				match = false
+				break
+			}
+		}
+		if match {
+			return len(tail)
+		}
+	}
+	return 0
 }
 
 func (sc *ValueSequenceChecker) advance() bool {

@@ -59,7 +59,10 @@ func (s *Sessions) Mint(username string, ttl time.Duration) (*Session, error) {
 	s.mu.Lock()
 	s.m[tok] = sess
 	s.mu.Unlock()
-	return sess, nil
+	// A copy for the same reason as Lookup: the stored one is written under
+	// the lock as soon as the token is first used.
+	cp := *sess
+	return &cp, nil
 }
 
 // Lookup returns the session for a token if it exists and is not expired.
@@ -84,7 +87,12 @@ func (s *Sessions) Lookup(token string, ttl time.Duration) (*Session, error) {
 	if ttl > 0 {
 		sess.Expires = now.Add(ttl)
 	}
-	return sess, nil
+	// A COPY. The map's session is written here, under the lock, every time
+	// the token is used; handing out the shared pointer let a handler read
+	// Expires with no lock while another request slid it forward -- a data
+	// race on every concurrent pair of requests from one browser.
+	cp := *sess
+	return &cp, nil
 }
 
 // Revoke deletes a token. Used by an explicit logout. Idempotent.

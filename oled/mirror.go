@@ -110,7 +110,7 @@ func (m *Mirror) serve() {
 //
 //	FRAME  -> "OK <n>\n" followed by n raw framebuffer bytes, or "NO <why>"
 //	TEXT   -> "OK <n>\n" followed by n bytes of text,           or "NO <why>"
-//	PRESS <button> -> "OK" / "ERR <why>"
+//	PRESS <button> -> "OK" / "ERR <why>", or "NO <why>" while withheld
 //
 // Deliberately trivial. This carries a 1KB bitmap between two processes on
 // the same box; anything with a schema and a handshake would be more code
@@ -153,6 +153,18 @@ func (m *Mirror) handle(c net.Conn) {
 		b, ok := ParseButton(fields[1])
 		if !ok {
 			fmt.Fprintf(c, "ERR no such button %q\n", fields[1])
+			return
+		}
+		// No presses while the screen is withheld. Seeing nothing did not
+		// stop a console session pressing BLIND, and on the first-run
+		// credentials screen a few known presses confirm or erase the
+		// credentials for the person standing at the device. The same "NO"
+		// the frame gets, so the service answers 409 as it does for the
+		// picture -- and as the CardputerZero panel already does for keys.
+		// The daemon's loop checks again when it applies the press, in case
+		// the secret appeared after this answer.
+		if m.Frame() == nil {
+			fmt.Fprintf(c, "NO this screen is not mirrored\n")
 			return
 		}
 		if !m.Press(b) {
