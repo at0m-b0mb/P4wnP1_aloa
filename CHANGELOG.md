@@ -34,9 +34,16 @@
   again. Now the gate starts with the session, ordered before APPLaunch, and
   decides before the launcher draws: if the engine answers, the launcher's
   start is cancelled and the panel opens instead; if the engine is stopped or
-  silent, the launcher opens as usual and nothing takes the screen later. If
-  the panel cannot start, the launcher is started again. The panel keeps the
-  boot logo up until its first frame, not a black screen.
+  silent, the launcher opens as usual and nothing takes the screen later.
+- **The boot logo gives way to the panel.** The image's splash (`fb_load`)
+  holds the display until it sees APPLaunch running, so with the launcher
+  skipped the panel ran hidden behind the logo. The gate now waits for the
+  panel's first frame, then ends the splash: logo to panel, no black gap.
+  **New polkit grant:** the `sudo` group may stop `fb_load.service`, and only
+  stop it. If the panel cannot start, or the splash cannot be ended, the
+  launcher opens instead and ends the splash by itself. The saved screen
+  brightness is restored, as APPLaunch does. On the device: logo at 15.7 s,
+  panel at 31.2 s, splash ended at 33.0 s; the launcher never started.
 - **The panel's Target row** reads the USB controller's own status register.
   Unplugging the cable used to leave it on "computer connected": the CM0 has
   no VBUS sense and the UDC state never leaves `configured`.
