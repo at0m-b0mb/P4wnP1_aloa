@@ -6,7 +6,9 @@ package service
 import (
 	"errors"
 	"fmt"
+	"os"
 	"strings"
+	"syscall"
 	"testing"
 )
 
@@ -160,5 +162,71 @@ func TestInsertFailureNamesTheImage(t *testing.T) {
 	err := mountUMSInto(write, "/lun", "/img/x", false)
 	if err == nil || !strings.Contains(err.Error(), "/img/x") {
 		t.Errorf("error %v does not name the image the operator chose", err)
+	}
+}
+
+// FORCED EJECT (2026-12-09). The console promises, before the operator
+// confirms, that Eject and a swap pull the disk from the host at once. The
+// plain write is refused (EBUSY) for exactly the disk a host has mounted, so
+// Eject failed in the ordinary case on the device. lun.N/forced_eject is the
+// kernel's way to do what was promised. The EBUSY below is the kernel's
+// answer, modelled exactly: only the eject write to lun/file refuses.
+
+func busyLun(extra map[string]error) map[string]error {
+	fail := map[string]error{"/lun/file=\n": &os.PathError{Op: "write", Path: "/lun/file", Err: syscall.EBUSY}}
+	for k, v := range extra {
+		fail[k] = v
+	}
+	return fail
+}
+
+func TestBusyEjectIsForced(t *testing.T) {
+	write, got := recorder(busyLun(nil))
+	if err := mountUMSInto(write, "/lun", "", false); err != nil {
+		t.Fatalf("a held disk must still eject when the operator asks: %v", err)
+	}
+	want := []wr{{"/lun/file", "\n"}, {"/lun/forced_eject", "1"}}
+	if fmt.Sprint(*got) != fmt.Sprint(want) {
+		t.Fatalf("writes = %+v, want %+v", *got, want)
+	}
+}
+
+func TestBusySwapIsForcedThenInserts(t *testing.T) {
+	write, got := recorder(busyLun(nil))
+	if err := mountUMSInto(write, "/lun", "/img/b.img", false); err != nil {
+		t.Fatalf("a swap over a held disk must go through: %v", err)
+	}
+	want := []wr{{"/lun/file", "\n"}, {"/lun/forced_eject", "1"}, {"/lun/cdrom", "0"}, {"/lun/file", "/img/b.img"}}
+	if fmt.Sprint(*got) != fmt.Sprint(want) {
+		t.Fatalf("writes = %+v, want %+v", *got, want)
+	}
+}
+
+func TestBusyEjectWithoutForcedEjectExplains(t *testing.T) {
+	// A kernel before 5.18 has no forced_eject attribute.
+	write, got := recorder(busyLun(map[string]error{
+		"/lun/forced_eject=1": &os.PathError{Op: "open", Path: "/lun/forced_eject", Err: syscall.ENOENT},
+	}))
+	err := mountUMSInto(write, "/lun", "/img/b.img", false)
+	if err == nil {
+		t.Fatal("with no forced eject, a held disk must fail")
+	}
+	msg := strings.ToLower(err.Error())
+	for _, want := range []string{"host", "eject", "no such file"} {
+		if !strings.Contains(msg, want) {
+			t.Errorf("message must mention %q: %s", want, err)
+		}
+	}
+	if len(*got) != 2 {
+		t.Errorf("nothing may be inserted after a failed eject: %+v", *got)
+	}
+}
+
+// Control: the model must really refuse, or the three tests above prove
+// nothing about the fallback.
+func TestBusyLunModelRefuses(t *testing.T) {
+	write, _ := recorder(busyLun(nil))
+	if err := write("/lun/file", []byte("\n")); !errors.Is(err, syscall.EBUSY) {
+		t.Fatal("the busy-LUN model does not refuse the eject write")
 	}
 }

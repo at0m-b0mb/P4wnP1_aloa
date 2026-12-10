@@ -1,5 +1,41 @@
 # changelog
 
+## v0.9.4 -- 2026-12-09 -- Eject means eject, and uninstalling gives the launcher back
+
+### USB Mass Storage
+
+- **Eject works while the host has the disk mounted.** The console's Eject and
+  image swap both promise that the host loses the disk at once, but the engine
+  cleared `lun.0/file`, which the kernel refuses (EBUSY) for exactly the disk a
+  host has mounted: every operating system locks the medium on mount, so Eject
+  failed in the ordinary case. On EBUSY the engine now writes
+  `lun.0/forced_eject` (Linux 5.18 and later), which detaches the image
+  whatever the host thinks; the host sees "medium not present", as if a card
+  were pulled from a reader. A kernel without that attribute still gets the
+  old explanation (eject on the host first), now with the reason the forced
+  eject failed. Tests: `service/ums_mount_test.go`.
+
+### The CardputerZero packages (p4wnp1-aloa 0.9.4 .deb, p4wnp1-panel 0.9.4)
+
+- **Uninstalling while P4wnP1 is the auto-start app returns to the launcher.**
+  After an auto-start boot the gate has stopped APPLaunch, and only the
+  panel's wrapper started it again. Removal stopped the panel's unit, systemd
+  killed the wrapper with the panel, and the launcher never came back: the
+  screen kept the panel's last frame. A reboot before the removal had
+  finished went straight back into P4wnP1. Now the wrapper survives the stop
+  and reopens the launcher, the panel's prerm reopens it for the user who
+  owns one (never a second launcher), and the uninstaller switches auto-start
+  off as its very first step, so even an interrupted removal boots to the
+  launcher.
+- **The Cable page follows the cable.** It read what was deployed only when
+  opened, so a deploy from the web console never reached a device showing
+  Cable. It now re-reads every 1.5 s; toggles the owner has not changed
+  follow the cable, edits not yet deployed are kept. The footer says what is
+  on the cable and whether a computer is connected, and "Deployed" no longer
+  says the host sees the gadget when nothing is plugged in.
+- **The store icon is the gold bolt again**, the launcher's own mark. A repo
+  art refresh had put the November bar-chart icon back.
+
 ## v0.9.3 -- 2026-12-06 -- the device names its maintainer, and the CardputerZero boots straight into P4wnP1
 
 ### The USB identity

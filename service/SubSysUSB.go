@@ -891,20 +891,37 @@ func mountUMSInto(write func(string, []byte) error, lun, filename string, cdrom 
 		// both. The kernel's fsg_store_file() returns it when
 		// prevent_medium_removal is set and the LUN is open -- that is, when
 		// the ATTACHED HOST has locked the medium, which every operating
-		// system does the moment it mounts the volume. Nothing on this device
-		// can clear it; the host has to let go.
+		// system does the moment it mounts the volume. A plain write cannot
+		// clear it; forced_eject (below) can.
 		//
 		// The bare errno is actively misleading: "device or resource busy"
 		// reads as a fault on the P4wnP1, and an operator will go looking for
 		// a stuck process here rather than ejecting the drive on the machine
 		// in front of them. Confirmed on hardware -- macOS held the lock
 		// through `diskutil unmount`, and only `diskutil eject` released it.
+		//
+		// FORCED EJECT (2026-12-09). The console's Eject and image swap both
+		// tell the operator, before they confirm, that the host loses the disk
+		// at once and without an unmount. The plain write could never do that:
+		// it is refused for exactly the disk a host has mounted, so Eject
+		// failed in the ordinary case (reported from the device: mass storage
+		// on, an image attached, Eject failed). The kernel offers the
+		// operation the console promises: lun.N/forced_eject (Linux 5.18,
+		// f_mass_storage) clears prevent_medium_removal and detaches the
+		// backing file whatever the host thinks. The host then reads "medium
+		// not present", as if the card were pulled from a reader. Only on a
+		// kernel without the attribute does the old explanation stand.
 		if errors.Is(err, syscall.EBUSY) {
-			return errors.New("the attached host is holding the current image open, so it cannot be ejected. " +
-				"Eject or safely-remove the drive ON THE HOST first, then try again -- " +
-				"unmounting the volume is not always enough, the host must release the device")
+			ferr := write(lun+"/forced_eject", []byte("1"))
+			if ferr != nil {
+				return fmt.Errorf("the attached host is holding the current image open, so it cannot be ejected "+
+					"(and this kernel refused a forced eject: %v). "+
+					"Eject or safely-remove the drive ON THE HOST first, then try again -- "+
+					"unmounting the volume is not always enough, the host must release the device", ferr)
+			}
+		} else {
+			return fmt.Errorf("ejecting the current USB Mass Storage image failed: %v", err)
 		}
-		return fmt.Errorf("ejecting the current USB Mass Storage image failed: %v", err)
 	}
 	if filename == "" {
 		return nil
