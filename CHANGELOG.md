@@ -1,6 +1,6 @@
 # changelog
 
-## Unreleased (proposed v0.9.5) -- the engine can be told from whatever else holds its port
+## v0.9.5 -- 2026-12-12 -- the engine can be told from whatever else holds its port
 
 ### Callers on the device
 
@@ -29,6 +29,20 @@
 - Tests: `service/api_socket_test.go`; `tools/smoke-test.sh` checks the modes,
   the answers and that the socket goes away on shutdown, against the real
   binary.
+
+### The CardputerZero packages (p4wnp1-aloa 0.9.5 .deb, p4wnp1-panel 0.9.13)
+
+- **The hotspot helper asks the engine on the socket only.** It runs as root
+  and writes the hotspot's name and key into `hostapd.conf`; it used to take
+  them from whatever answered on port 8000. It now checks that the socket and
+  its folders are root's and that root is listening, and has no fallback.
+- **The package installs a marker, `/usr/lib/p4wnp1-aloa/api-socket`.** It
+  tells the panel that this engine has a socket, so a panel that finds no
+  socket talks to nothing instead of falling back to the port. The package
+  build refuses an engine binary that has no socket.
+- **The boot gate probes the socket**, and the port only when no socket
+  exists.
+- The panel's side is in panel 0.9.13.
 
 ## v0.9.4 -- 2026-12-09 -- Eject means eject, and uninstalling gives the launcher back
 
