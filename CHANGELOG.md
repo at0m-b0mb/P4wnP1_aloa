@@ -1,5 +1,35 @@
 # changelog
 
+## Unreleased (proposed v0.9.5) -- the engine can be told from whatever else holds its port
+
+### Callers on the device
+
+- **The JSON API also listens on a unix socket, `/run/p4wnp1-engine/api.sock`.**
+  The CardputerZero panel and the hotspot helper both called the API at
+  `127.0.0.1:8000`. That port is unprivileged, so while the service is down
+  (an upgrade, a crash, a stop) any local process can bind it and answer in
+  the engine's place. It cannot use the token it is handed, because sessions
+  die with the service, but it can lie: a join QR for a network it chose on
+  the panel, or a name and key that the root hotspot helper then writes into
+  `hostapd.conf`. A port says nothing about who is behind it. The service now
+  makes a directory only root can write (0755) and listens on a socket in it
+  (0666), so a caller can check with `lstat` that root made it and ask the
+  kernel for the peer's uid before sending anything.
+- The socket serves `/api/v1/` and nothing else: no console files, no login,
+  no gRPC-web. It is the same handler as port 8000, so every request still
+  needs a bearer token and the panel's credential is still held to its
+  allowlist.
+- The service makes the directory itself, because it starts before
+  `sysinit.target` and `systemd-tmpfiles` may not have run. A socket left by
+  a killed service is replaced; anything else at the path is refused and left
+  alone. If the socket cannot be made the service logs a warning and carries
+  on: the console and the CLI do not need it.
+- Ports 8000 and 50051 are unchanged. The web console, the CLI and panels
+  from before this change work as they did.
+- Tests: `service/api_socket_test.go`; `tools/smoke-test.sh` checks the modes,
+  the answers and that the socket goes away on shutdown, against the real
+  binary.
+
 ## v0.9.4 -- 2026-12-09 -- Eject means eject, and uninstalling gives the launcher back
 
 ### USB Mass Storage

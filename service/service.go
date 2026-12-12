@@ -475,6 +475,11 @@ func (s *Service) Stop() {
 	if s.SubSysEvent != nil {
 		safeStop("event manager", s.SubSysEvent.Stop)
 	}
+	// Take the API socket away first, so a caller sees "not there" rather than
+	// a socket nobody answers.
+	if s.SubSysRPC != nil && s.SubSysRPC.stopAPISocket != nil {
+		safeStop("API socket", s.SubSysRPC.stopAPISocket)
+	}
 	// Drop the local script credential. /run is a tmpfs so the file would go
 	// on reboot anyway, but `systemctl stop` is not a reboot.
 	if s.SubSysAuth != nil {

@@ -56,6 +56,10 @@ type server struct {
 
 	listenAddrGrpc string
 	listenAddrWeb  string
+
+	// stopAPISocket closes the unix-socket listener (api_socket.go) and
+	// removes the socket. Nil when the socket could not be made.
+	stopAPISocket func()
 }
 
 // listImages lists a UMS image folder, treating an ABSENT folder as empty.
@@ -1889,6 +1893,20 @@ func (srv *server) StartRpcServerAndWeb(host string, gRPCPort string, webPort st
 		}
 	}()
 	log.Printf("P4wnP1 gRPC-web server listening on %s", http_srv.Addr)
+
+	// The same JSON API on a unix socket in a directory only root can write,
+	// so a caller on this device can tell this service from whatever else
+	// might be holding port 8000 while it is down. See api_socket.go.
+	//
+	// Not fatal: the console and the CLI do not need it, and a device that
+	// stays down because of it would be a worse fault than the one it fixes.
+	if stop, err := startAPISocket(apiSocketPath, apiHandler); err != nil {
+		log.Printf("WARNING: API socket unavailable: %v", err)
+		log.Printf("WARNING: the CardputerZero panel and the hotspot helper reach this service only through that socket")
+	} else {
+		srv.stopAPISocket = stop
+		log.Printf("P4wnP1 JSON API listening on unix socket %s", apiSocketPath)
+	}
 }
 
 // consoleCSP is the console's whole policy: everything from the device itself,

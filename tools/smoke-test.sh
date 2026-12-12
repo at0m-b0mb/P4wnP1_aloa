@@ -176,6 +176,35 @@ else
     ok "skipped CLI-without-login check (a cached token exists)"
 fi
 
+# The JSON API on a unix socket (service/api_socket.go): how the CardputerZero
+# panel and the hotspot helper tell this service from whatever else might hold
+# port 8000. The modes are the promise -- a directory only root can write, a
+# socket anyone may connect to -- so they are checked as the caller checks them.
+SOCK=/run/p4wnp1-engine/api.sock
+[ -S "$SOCK" ] && ok "the API socket exists" || bad "the API socket exists" "no socket at $SOCK"
+check "the API socket's directory is root's, 0755" "755 0" "$(stat -c '%a %u' /run/p4wnp1-engine 2>/dev/null)"
+check "the API socket is root's, 0666"             "666 0" "$(stat -c '%a %u' "$SOCK" 2>/dev/null)"
+check "socket: unauthenticated API is refused" "401" "$(code --unix-socket "$SOCK" http://localhost/api/v1/rpc)"
+check "socket: a session is accepted"          "200" "$(code --unix-socket "$SOCK" -H "Authorization: Bearer $TOK" http://localhost/api/v1/rpc)"
+check "socket: an RPC answers"                 "200" \
+  "$(code --unix-socket "$SOCK" -X POST $JSON -H "Authorization: Bearer $TOK" -d 'null' http://localhost/api/v1/rpc/ListStoredHIDScripts)"
+# The same handler as port 8000, so the same answer: here for an RPC that has
+# no hardware to talk to in a container and says so.
+check "socket: answers what port 8000 answers" \
+  "$(code -X POST $JSON -H "Authorization: Bearer $TOK" -d 'null' http://127.0.0.1:8000/api/v1/rpc/GetDeployedGadgetSetting)" \
+  "$(code --unix-socket "$SOCK" -X POST $JSON -H "Authorization: Bearer $TOK" -d 'null' http://localhost/api/v1/rpc/GetDeployedGadgetSetting)"
+check "socket: the console is not served"      "404" "$(code --unix-socket "$SOCK" http://localhost/app/)"
+check "socket: login is not served"            "404" "$(code --unix-socket "$SOCK" -X POST $JSON -d '{}' http://localhost/api/auth/login)"
+# The panel's own credential, as the panel sends it.
+PTOK=$(cat /run/p4wnp1/panel.token 2>/dev/null)
+check "socket: the panel's credential reads state" "200" \
+  "$(code --unix-socket "$SOCK" -X POST $JSON -H "Authorization: Bearer $PTOK" -d 'null' http://localhost/api/v1/rpc/ListStoredHIDScripts)"
+check "socket: the panel's credential is still held to its allowlist" "403" \
+  "$(code --unix-socket "$SOCK" -X POST $JSON -H "Authorization: Bearer $PTOK" -d '{}' http://localhost/api/v1/rpc/FSWriteFile)"
+# Positive control for the checks above: the same request to a socket that is
+# not there must NOT read as an HTTP status.
+check "control: a missing socket gives no status" "000" "$(code --unix-socket /run/p4wnp1-engine/none.sock http://localhost/api/v1/rpc)"
+
 # After every malformed request above, it must still be serving.
 kill -0 "$SVC" 2>/dev/null && ok "service still alive after hostile input" \
                            || bad "service still alive after hostile input" "it died"
@@ -184,6 +213,10 @@ kill -TERM "$SVC" 2>/dev/null
 for i in $(seq 1 15); do kill -0 "$SVC" 2>/dev/null || break; sleep 1; done
 kill -0 "$SVC" 2>/dev/null && bad "clean shutdown on SIGTERM" "still running after 15s" \
                            || ok "clean shutdown on SIGTERM"
+# A socket nobody answers would make a caller wait; a stopped service takes it
+# away so the caller sees "not there" at once.
+[ -e "$SOCK" ] && bad "the API socket is removed on shutdown" "still at $SOCK" \
+               || ok "the API socket is removed on shutdown"
 
 echo
 echo "  ---- $PASS passed, $FAIL failed ----"
